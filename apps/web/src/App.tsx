@@ -110,7 +110,8 @@ export default function App() {
   const [channels, setChannels] = useState<AnyObj[]>([]);
   const [channelId, setChannelId] = useState<string>(localStorage.getItem('studio-channel') || '');
   const [toasts, setToasts] = useState<{ id: number; msg: string; kind: string }[]>([]);
-  const [tick, setTick] = useState(0);
+  const [tick, setTick] = useState(0); // retained for manual refresh triggers
+  void tick; void setTick;
   const [editingJob, setEditingJob] = useState<string>('');
   const [scenes, setScenes] = useState<AnyObj[]>([]);
   const [wizardStep, setWizardStep] = useState(0);
@@ -138,11 +139,12 @@ export default function App() {
     } catch { /* surfaced via toasts on actions */ }
   }, [channelId]);
 
-  useEffect(() => { refresh(); }, [refresh, view, tick]);
+  useEffect(() => { refresh(); }, [refresh, view]);
 
-  // SSE for live job updates with polling fallback; payload actually used now
+  // SSE for live job updates (payload used directly — no full-page refetch storm)
   useEffect(() => {
     let es: EventSource | null = null;
+    const fetchJobs = () => get('/api/jobs').then(setJobs).catch(() => {});
     try {
       es = new EventSource('/api/events/stream');
       es.onmessage = ev => {
@@ -152,10 +154,10 @@ export default function App() {
           (data.jobs || []).forEach((j: AnyObj) => { map[j.id] = j; });
           setLiveJobs(map);
         } catch { /* ignore */ }
-        setTick(t => t + 1);
+        fetchJobs();
       };
     } catch { /* poll fallback below */ }
-    const iv = setInterval(() => { setTick(t => t + 1); setNow(Date.now()); }, 10000);
+    const iv = setInterval(fetchJobs, 15000);
     const iv1 = setInterval(() => setNow(Date.now()), 1000);
     return () => { es?.close(); clearInterval(iv); clearInterval(iv1); };
   }, []);

@@ -92,8 +92,8 @@ def main(argv=None):
         return
     if args.cmd == "serve":
         import uvicorn
-        from .server import app
-        uvicorn.run(app, host="127.0.0.1", port=args.port)
+        from .server import app, LOG_CONFIG
+        uvicorn.run(app, host="127.0.0.1", port=args.port, log_config=LOG_CONFIG)
         return
 
 

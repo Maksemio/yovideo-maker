@@ -31,6 +31,19 @@ _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
 app = FastAPI(title="YoVideo Maker", version="0.1.0")
 
+# Quiet logs: startup/errors visible, per-request access spam suppressed
+LOG_CONFIG = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"default": {"fmt": "%(levelname)s: %(message)s"}},
+    "handlers": {"default": {"formatter": "default", "class": "logging.StreamHandler", "stream": "ext://sys.stdout"}},
+    "loggers": {
+        "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        "uvicorn.error": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        "uvicorn.access": {"handlers": ["default"], "level": "WARNING", "propagate": False},
+    },
+}
+
 
 def _check_token(request: Request):
     tok = os.environ.get("STUDIO_API_TOKEN", "")
@@ -62,12 +75,24 @@ class SettingsIn(BaseModel):
 @app.get("/api/health")
 def health():
     return {"ok": True, "strict_free_mode": store.strict_free_mode,
-            "ffmpeg": hw.probe().ffmpeg_available}
+            "ffmpeg": _hardware_cached()["ffmpeg_available"]}
+
+
+_HW_CACHE: dict = {"at": 0.0, "data": None}
+
+
+def _hardware_cached() -> dict:
+    """Hardware probe spawns sysctl subprocesses — cache 60s (UI polls it)."""
+    now = _time.time()
+    if _HW_CACHE["data"] is None or now - _HW_CACHE["at"] > 60:
+        _HW_CACHE["data"] = hw.probe().to_dict()
+        _HW_CACHE["at"] = now
+    return _HW_CACHE["data"]
 
 
 @app.get("/api/hardware")
 def hardware():
-    return hw.probe().to_dict()
+    return _hardware_cached()
 
 
 @app.get("/api/models")
@@ -83,7 +108,7 @@ def benchmarks():
 @app.get("/api/tiers")
 def tiers():
     from .tiers import tier_for_ram, tier_plan, TIERS
-    ram = hw.probe().total_ram_gb
+    ram = _hardware_cached()["total_ram_gb"]
     return {"detected_tier": tier_for_ram(ram), "ram_gb": ram,
             "plans": [tier_plan(t) for t in TIERS]}
 
@@ -669,7 +694,7 @@ def health_full():
     import shutil as _sh
     jobs = store.list_jobs(limit=200)
     data_bytes = sum(p.stat().st_size for p in store.data_dir.rglob("*") if p.is_file())
-    return {"hardware": hw.probe().to_dict(), "benchmarks": store.latest_benchmarks(),
+    return {"hardware": _hardware_cached(), "benchmarks": store.latest_benchmarks(),
             "counts": {"channels": len(store.list_channels()), "videos": len(store.list_videos(limit=1000)),
                        "jobs": len(jobs), "failed_jobs": sum(1 for j in jobs if j["state"] == "failed"),
                        "competitors": len(store.list_competitors()), "ideas": len(store.list_ideas())},
@@ -991,4 +1016,4 @@ def root():
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host=os.environ.get("STUDIO_HOST", "127.0.0.1"),
-                port=int(os.environ.get("STUDIO_PORT", "8765")))
+                port=int(os.environ.get("STUDIO_PORT", "8765")), log_config=LOG_CONFIG)
