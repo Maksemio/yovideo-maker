@@ -1,0 +1,629 @@
+"""Local API server. Binds 127.0.0.1 by default. Serves the SPA + JSON API.
+Run: `studio serve` or `python -m studio.server` (port 8765)."""
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import hardware as hw
+from .autopilot import start_background
+from .db import Store, default_data_dir
+from .pipeline import ProductionPipeline
+from .providers import OpenRouterProvider, ProviderUnavailable
+from .publishing import (YouTubeProvider, build_auth_url, exchange_code,
+                         load_token, publish_video, save_token)
+from .registry import list_models
+from . import research_engine
+
+BASE = Path(__file__).resolve().parent
+STATIC = BASE / "static"
+store = Store()
+store.recover_interrupted()
+pipeline = ProductionPipeline(store, store.data_dir)
+_autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
+
+app = FastAPI(title="Autonomous YouTube Studio", version="0.1.0")
+
+
+def _check_token(request: Request):
+    tok = os.environ.get("STUDIO_API_TOKEN", "")
+    if tok and request.headers.get("X-Studio-Token") != tok:
+        raise HTTPException(401, "bad or missing X-Studio-Token")
+
+
+class ChannelIn(BaseModel):
+    name: str
+    niche: str = ""
+    language: str = "en"
+
+
+class ProduceIn(BaseModel):
+    topic: str
+    channel_id: str | None = None
+    niche: str | None = None
+    target_minutes: float = 1.0
+    force: bool = False
+
+
+class SettingsIn(BaseModel):
+    strict_free_mode: bool | None = None
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "strict_free_mode": store.strict_free_mode,
+            "ffmpeg": hw.probe().ffmpeg_available}
+
+
+@app.get("/api/hardware")
+def hardware():
+    return hw.probe().to_dict()
+
+
+@app.get("/api/models")
+def models(kind: str | None = None):
+    return list_models(kind)
+
+
+@app.get("/api/benchmarks")
+def benchmarks():
+    return store.latest_benchmarks()
+
+
+class BenchRunIn(BaseModel):
+    kind: str = "llm"
+
+
+@app.post("/api/benchmarks/run")
+def benchmark_run(body: BenchRunIn, request: Request):
+    _check_token(request)
+    import subprocess as _sp, sys as _sys
+    if body.kind not in ("llm", "tts", "whisper", "image"):
+        raise HTTPException(400, "kind must be llm|tts|whisper|image")
+    def _run():
+        _sp.run([_sys.executable, "-m", "studio.benchmark", body.kind],
+                capture_output=True, text=True, timeout=7200)
+    threading.Thread(target=_run, daemon=True).start()
+    return {"started": body.kind, "note": "running in background; refresh benchmarks shortly"}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return {"STRICT_FREE_MODE": store.strict_free_mode}
+
+
+@app.post("/api/settings")
+def post_settings(body: SettingsIn, request: Request):
+    _check_token(request)
+    if body.strict_free_mode is not None:
+        store.set_setting("STRICT_FREE_MODE", "1" if body.strict_free_mode else "0")
+    return {"STRICT_FREE_MODE": store.strict_free_mode}
+
+
+@app.get("/api/channels")
+def channels():
+    return store.list_channels()
+
+
+@app.post("/api/channels")
+def create_channel(body: ChannelIn, request: Request):
+    _check_token(request)
+    return store.create_channel(body.name, body.niche, body.language)
+
+
+def _run_job(job_id: str):
+    try:
+        pipeline.run(job_id)
+    except Exception:
+        pass  # state/error persisted on the job row
+
+
+@app.post("/api/produce")
+def produce(body: ProduceIn, request: Request):
+    _check_token(request)
+    channel = store.get_channel(body.channel_id) if body.channel_id else store.ensure_default_channel()
+    if not channel:
+        raise HTTPException(404, "channel not found")
+    job = store.create_job(channel["id"], "produce_video", {
+        "topic": body.topic, "niche": body.niche or channel.get("niche"),
+        "target_minutes": body.target_minutes, "force": body.force,
+    })
+    threading.Thread(target=_run_job, args=(job["id"],), daemon=True).start()
+    return {"job_id": job["id"], "channel_id": channel["id"], "status": "queued"}
+
+
+@app.get("/api/jobs")
+def jobs():
+    return store.list_jobs()
+
+
+@app.get("/api/jobs/{job_id}")
+def job(job_id: str):
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    return j
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry(job_id: str, request: Request):
+    _check_token(request)
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    store.update_job(job_id, state="queued", error=None)
+    threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/videos")
+def videos():
+    return store.list_videos()
+
+
+@app.get("/api/videos/{video_id}")
+def video(video_id: str):
+    v = store.get_video(video_id)
+    if not v:
+        raise HTTPException(404, "video not found")
+    return v
+
+
+@app.get("/api/videos/{video_id}/assets")
+def assets(video_id: str):
+    return store.list_assets(video_id)
+
+
+@app.get("/api/openrouter/free-models")
+def free_models():
+    try:
+        return OpenRouterProvider(strict_free=store.strict_free_mode).fetch_free_models()
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e),
+                                                      "note": "local MLX/template providers remain available offline"})
+
+
+# ======================================================================
+# WS1 Research / WS4 Publishing / WS5 Autopilot+Learning / Studio editors
+# ======================================================================
+FEATURE_DEFAULTS = {"AUTO_UPLOAD": "1", "VISIBILITY": "private", "AUTOPILOT_ENABLED": "0",
+                    "RESEARCH_TIER": "auto", "BRAIN_BOOST": "auto", "DEV_TOKEN_FILE": "0",
+                    "WIZARD_DONE": "0"}
+
+
+def _tier(channel_id: str | None) -> str:
+    pref = store.feature("RESEARCH_TIER", "auto")
+    if pref != "auto":
+        return pref
+    yt = YouTubeProvider(store)
+    if yt.connected():
+        return "api"
+    if store.list_competitor_videos(channel_id, limit=1):
+        return "rss-import"
+    return "heuristic"
+
+
+class FeatureIn(BaseModel):
+    key: str
+    value: str
+
+
+@app.get("/api/features")
+def features():
+    out = {"STRICT_FREE_MODE": store.strict_free_mode}
+    for k, d in FEATURE_DEFAULTS.items():
+        out[k] = store.feature(k, d)
+    return out
+
+
+@app.post("/api/features")
+def set_feature(body: FeatureIn, request: Request):
+    _check_token(request)
+    store.set_feature(body.key, body.value)
+    return {"ok": True, "key": body.key, "value": body.value}
+
+
+class ChannelPatch(BaseModel):
+    name: str | None = None
+    niche: str | None = None
+    language: str | None = None
+    brand: dict | None = None
+    schedule: dict | None = None
+    permissions: dict | None = None
+
+
+@app.patch("/api/channels/{channel_id}")
+def patch_channel(channel_id: str, body: ChannelPatch, request: Request):
+    _check_token(request)
+    kw = {}
+    if body.name is not None:
+        kw["name"] = body.name
+    if body.niche is not None:
+        kw["niche"] = body.niche
+    if body.language is not None:
+        kw["language"] = body.language
+    if body.brand is not None:
+        kw["brand_json"] = body.brand
+    if body.schedule is not None:
+        kw["schedule_json"] = body.schedule
+    if body.permissions is not None:
+        kw["permissions_json"] = body.permissions
+    ch = store.update_channel(channel_id, **kw)
+    if not ch:
+        raise HTTPException(404, "channel not found")
+    return ch
+
+
+# ---- competitors / research -------------------------------------------
+class CompetitorIn(BaseModel):
+    name: str
+    channel_url: str = ""
+    rss_url: str = ""
+    channel_id: str | None = None
+
+
+@app.get("/api/competitors")
+def competitors(channel_id: str | None = None):
+    return store.list_competitors(channel_id)
+
+
+@app.post("/api/competitors")
+def create_competitor(body: CompetitorIn, request: Request):
+    _check_token(request)
+    ch = store.ensure_default_channel()
+    rss = body.rss_url or research_engine.competitor_rss_url(body.channel_url)
+    return store.add_competitor(body.channel_id or ch["id"], body.name, body.channel_url, rss, "manual")
+
+
+@app.post("/api/competitors/{cid}/poll")
+def poll_competitor(cid: str, request: Request):
+    _check_token(request)
+    comp = store.get_competitor(cid)
+    if not comp:
+        raise HTTPException(404, "competitor not found")
+    return research_engine.poll_competitor_rss(store, comp)
+
+
+@app.post("/api/competitors/poll-all")
+def poll_all(request: Request):
+    _check_token(request)
+    return [research_engine.poll_competitor_rss(store, c) for c in store.list_competitors()]
+
+
+@app.get("/api/competitor-videos")
+def competitor_videos(channel_id: str | None = None):
+    return store.list_competitor_videos(channel_id)
+
+
+class CsvIn(BaseModel):
+    text: str
+    competitor_id: str | None = None
+
+
+@app.post("/api/import/competitor-csv")
+def import_comp_csv(body: CsvIn, request: Request):
+    _check_token(request)
+    if not body.competitor_id:
+        raise HTTPException(400, "competitor_id required")
+    return research_engine.import_competitor_csv(store, body.competitor_id, body.text)
+
+
+@app.post("/api/import/own-metrics-csv")
+def import_own_csv(body: CsvIn, request: Request):
+    _check_token(request)
+    return research_engine.import_own_metrics_csv(store, body.text)
+
+
+class ResearchIn(BaseModel):
+    topic: str
+    niche: str = ""
+    channel_id: str | None = None
+    target_minutes: float = 10.0
+    queue: bool = False
+
+
+@app.post("/api/research/report")
+def research_report(body: ResearchIn, request: Request):
+    _check_token(request)
+    ch = store.get_channel(body.channel_id) if body.channel_id else store.ensure_default_channel()
+    niche = body.niche or (ch or {}).get("niche", "")
+    tier = _tier(ch["id"] if ch else None)
+    vids = store.list_competitor_videos(ch["id"] if ch else None)
+    report = research_engine.deep_research_report(body.topic, niche, tier, vids,
+                                                   store.list_videos(), body.target_minutes)
+    rid = store.add_research_report(ch["id"], body.topic, tier, report)
+    idea_id = None
+    if body.queue:
+        idea_id = store.add_idea(ch["id"], body.topic, report["score"], report)
+    return {"report_id": rid, "idea_id": idea_id, "report": report}
+
+
+class NicheIn(BaseModel):
+    seeds: list[str]
+    niche: str = ""
+    channel_id: str | None = None
+
+
+@app.post("/api/research/niche-discovery")
+def niche_discovery(body: NicheIn, request: Request):
+    _check_token(request)
+    ch = store.get_channel(body.channel_id) if body.channel_id else store.ensure_default_channel()
+    tier = _tier(ch["id"] if ch else None)
+    vids = store.list_competitor_videos(ch["id"] if ch else None)
+    return research_engine.niche_discovery(body.seeds, body.niche or (ch or {}).get("niche", ""), tier, vids)
+
+
+@app.get("/api/ideas")
+def ideas(channel_id: str | None = None):
+    return store.list_ideas(channel_id)
+
+
+@app.get("/api/research/reports")
+def reports(channel_id: str | None = None):
+    return store.list_research_reports(channel_id)
+
+
+# ---- schedules / autopilot ---------------------------------------------
+class ScheduleIn(BaseModel):
+    channel_id: str | None = None
+    kind: str
+    config: dict = {}
+    enabled: bool = True
+
+
+@app.get("/api/schedules")
+def schedules(channel_id: str | None = None):
+    return store.list_schedules(channel_id)
+
+
+@app.post("/api/schedules")
+def upsert_schedule(body: ScheduleIn, request: Request):
+    _check_token(request)
+    ch = store.ensure_default_channel()
+    return store.upsert_schedule(body.channel_id or ch["id"], body.kind, body.config, body.enabled)
+
+
+@app.post("/api/autopilot/tick")
+def autopilot_tick(request: Request):
+    _check_token(request)
+    from .autopilot import Autopilot
+    return Autopilot(store).tick(lambda jid: pipeline.run(jid))
+
+
+@app.post("/api/autopilot/emergency-stop")
+def emergency_stop(request: Request):
+    _check_token(request)
+    store.set_feature("AUTOPILOT_ENABLED", "0")
+    return {"autopilot": "stopped"}
+
+
+# ---- analytics / experiments --------------------------------------------
+@app.get("/api/analytics")
+def analytics():
+    return research_engine.analyze_performance(store.list_videos(limit=500), store.list_snapshots())
+
+
+@app.get("/api/snapshots")
+def snapshots(video_id: str | None = None):
+    return store.list_snapshots(video_id)
+
+
+class ExperimentIn(BaseModel):
+    channel_id: str | None = None
+    hypothesis: str
+    changed_variable: str = ""
+    expected: str = ""
+
+
+@app.get("/api/experiments")
+def experiments(channel_id: str | None = None):
+    return store.list_experiments(channel_id)
+
+
+@app.post("/api/experiments")
+def create_experiment(body: ExperimentIn, request: Request):
+    _check_token(request)
+    ch = store.ensure_default_channel()
+    eid = store.add_experiment(body.channel_id or ch["id"], body.hypothesis,
+                               body.changed_variable, body.expected)
+    return {"id": eid}
+
+
+class ExperimentUpdate(BaseModel):
+    observed: str | None = None
+    decision: str | None = None
+
+
+@app.post("/api/experiments/{eid}/update")
+def update_experiment(eid: str, body: ExperimentUpdate, request: Request):
+    _check_token(request)
+    kw = {k: v for k, v in body.model_dump().items() if v is not None}
+    store.update_experiment(eid, **kw)
+    return {"ok": True}
+
+
+# ---- publishing / youtube ------------------------------------------------
+@app.get("/api/publish-records")
+def publish_records(video_id: str | None = None):
+    return store.list_publish_records(video_id)
+
+
+@app.post("/api/publish/{video_id}")
+def publish(video_id: str, request: Request):
+    _check_token(request)
+    v = store.get_video(video_id)
+    if not v:
+        raise HTTPException(404, "video not found")
+    return publish_video(store, v)
+
+
+@app.get("/api/youtube/status")
+def youtube_status():
+    yt = YouTubeProvider(store)
+    return {"connected": yt.connected(), "has_client_id": bool(yt.client_id),
+            "features": "simulator",
+            "note": "Connect with your own Google Desktop OAuth client; until then publishing uses the local simulator."}
+
+
+class YtAuthIn(BaseModel):
+    client_id: str | None = None
+    client_secret: str | None = None
+
+
+@app.post("/api/youtube/auth-url")
+def yt_auth_url(body: YtAuthIn, request: Request):
+    _check_token(request)
+    if body.client_id:
+        store.set_setting("GOOGLE_CLIENT_ID", body.client_id)
+    if body.client_secret:
+        # client secrets are sensitive: Keychain only, never the DB
+        save_token(store, "google-client-secret", body.client_secret,
+                   dev_fallback=store.feature("DEV_TOKEN_FILE", "0") == "1")
+    cid = store.get_setting("GOOGLE_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID", "")
+    if not cid:
+        raise HTTPException(400, "client_id required (paste it in Settings > YouTube)")
+    return {"auth_url": build_auth_url(cid)}
+
+
+class YtExchangeIn(BaseModel):
+    code: str
+
+
+@app.post("/api/youtube/exchange")
+def yt_exchange(body: YtExchangeIn, request: Request):
+    _check_token(request)
+    cid = store.get_setting("GOOGLE_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID", "")
+    secret = load_token(store, "google-client-secret") or os.environ.get("GOOGLE_CLIENT_SECRET", "")
+    if not cid or not secret:
+        raise HTTPException(400, "Google client id/secret not configured")
+    tok = exchange_code(cid, secret, body.code)
+    if tok.get("refresh_token"):
+        save_token(store, "youtube-refresh-token", tok["refresh_token"],
+                   dev_fallback=store.feature("DEV_TOKEN_FILE", "0") == "1")
+    return {"connected": bool(tok.get("refresh_token")), "has_access_token": bool(tok.get("access_token"))}
+
+
+# ---- health / wizard -------------------------------------------------------
+@app.get("/api/health/full")
+def health_full():
+    import shutil as _sh
+    jobs = store.list_jobs(limit=200)
+    data_bytes = sum(p.stat().st_size for p in store.data_dir.rglob("*") if p.is_file())
+    return {"hardware": hw.probe().to_dict(), "benchmarks": store.latest_benchmarks(),
+            "counts": {"channels": len(store.list_channels()), "videos": len(store.list_videos(limit=1000)),
+                       "jobs": len(jobs), "failed_jobs": sum(1 for j in jobs if j["state"] == "failed"),
+                       "competitors": len(store.list_competitors()), "ideas": len(store.list_ideas())},
+            "data_dir": str(store.data_dir), "data_size_gb": round(data_bytes / 1e9, 3),
+            "free_disk_gb": round(_sh.disk_usage(str(store.data_dir)).free / 1e9, 1),
+            "features": features()}
+
+
+@app.get("/api/wizard")
+def wizard_state():
+    return {"done": store.feature("WIZARD_DONE", "0") == "1"}
+
+
+@app.post("/api/wizard/complete")
+def wizard_complete(request: Request):
+    _check_token(request)
+    store.set_feature("WIZARD_DONE", "1")
+    return {"done": True}
+
+
+# ---- studio editors ---------------------------------------------------------
+@app.get("/api/jobs/{job_id}/script")
+def job_script(job_id: str):
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    return {"script": (j.get("checkpoint") or {}).get("script"),
+            "storyboard": (j.get("checkpoint") or {}).get("storyboard")}
+
+
+class ScriptEditIn(BaseModel):
+    scenes: list[dict]
+
+
+@app.post("/api/jobs/{job_id}/script")
+def edit_script(job_id: str, body: ScriptEditIn, request: Request):
+    _check_token(request)
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    cp = dict(j.get("checkpoint") or {})
+    script = cp.get("script") or {}
+    script["scenes"] = body.scenes
+    cp["script"] = script
+    for k in ("storyboard", "scene_assets", "tts_assets", "stt_verify", "rendered_path", "qc"):
+        cp.pop(k, None)
+    store.update_job(job_id, checkpoint=cp, state="queued")
+    threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
+    return {"ok": True, "status": "requeued"}
+
+
+@app.post("/api/jobs/{job_id}/scenes/{idx}/regen-image")
+def regen_image(job_id: str, idx: int, request: Request):
+    _check_token(request)
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    cp = dict(j.get("checkpoint") or {})
+    sb = cp.get("storyboard") or []
+    if idx >= len(sb):
+        raise HTTPException(404, "scene not found")
+    from .providers import get_image_provider, ProceduralImageProvider
+    vdir = store.data_dir / "videos" / cp.get("video_id", "")
+    img_path = vdir / f"scene_{idx:04d}.png"
+    provider = get_image_provider(store=store)
+    try:
+        provider.generate(sb[idx]["image_prompt"], img_path)
+        used = getattr(provider, "id", "diffusers")
+    except Exception:
+        ProceduralImageProvider().generate(sb[idx]["image_prompt"], img_path)
+        used = "procedural-pillow (fallback)"
+    # invalidate downstream render so a retry re-composites with the new image
+    assets = [a for a in cp.get("scene_assets", []) if a.get("index") != idx]
+    assets.append({"index": idx, "image": str(img_path), "provider": used})
+    cp["scene_assets"] = assets
+    for k in ("rendered_path", "qc"):
+        cp.pop(k, None)
+    store.update_job(job_id, checkpoint=cp, state="queued")
+    return {"ok": True, "provider": used, "path": str(img_path)}
+
+
+@app.get("/media/{video_id}/final.mp4")
+def media_video(video_id: str):
+    v = store.get_video(video_id)
+    if not v or not v.get("path") or not Path(v["path"]).exists():
+        raise HTTPException(404, "no rendered file")
+    return FileResponse(v["path"], media_type="video/mp4")
+
+
+@app.get("/media/{video_id}/thumbnail.png")
+def media_thumb(video_id: str):
+    v = store.get_video(video_id)
+    if not v or not v.get("thumbnail_path") or not Path(v["thumbnail_path"]).exists():
+        raise HTTPException(404, "no thumbnail")
+    return FileResponse(v["thumbnail_path"], media_type="image/png")
+
+
+if STATIC.exists():
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/")
+def root():
+    idx = STATIC / "index.html"
+    return FileResponse(idx) if idx.exists() else JSONResponse({"app": "Autonomous YouTube Studio", "ui": "missing"})
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host=os.environ.get("STUDIO_HOST", "127.0.0.1"),
+                port=int(os.environ.get("STUDIO_PORT", "8765")))

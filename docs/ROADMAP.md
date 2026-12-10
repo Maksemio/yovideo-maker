@@ -1,0 +1,40 @@
+# Roadmap (from the full blueprint, Deliverables A–O)
+
+## Done in this build
+- [x] Phase 1 foundation: repo, hardware profiler, FastAPI sidecar, SQLite +
+      durable checkpointed job queue, model registry, web dashboard shell
+- [x] Phase 2 partial: provider abstraction, OpenRouter live free catalogue +
+      STRICT_FREE_MODE router, MLX/Kokoro/Diffusers gated providers
+- [x] Phase 4 partial: explainable idea scoring + research gate, template
+      script/storyboard, chapters/metadata generation
+- [x] Phase 5 partial: procedural + Diffusers image providers, macOS/Kokoro/mock
+      TTS, subtitle burn-in + ASS, FFmpeg compositor, QC gates, thumbnails
+- [x] Phase 6 partial: manual Studio workflow in the web UI (produce → queue → library)
+
+## Next
+- [x] **Stage 1 benchmark spike** — MLX Qwen3-8B, Kokoro-82M, mlx-whisper and
+      Dreamlike SD1.5 measured on this M2 Pro (docs/BENCHMARKS.md); results drive
+      auto-selection. FLUX.2-klein-4B download (~16 GB pipeline files) did not
+      finish in two attempts — MPS generation still unmeasured.
+- [x] **Stage 2 real providers wired** — LLM JSON scripts w/ fact-check+repair,
+      cached diffusion pipe (auto-dispatch by config), Kokoro cached pipeline,
+      one-pass Whisper verification w/ word timestamps. Demo videos produced
+      end-to-end with auto-selected providers, QC 100.
+- [x] **Stage 3 wizard + complete frontend** — 12-step setup wizard (all
+      connections skippable), all workspaces incl. Research/Autopilot/Analytics/
+      Strategy/Health, 5 themes, script + scene editors, feature toggles.
+- [x] **Stage 4 publishing (optional layer)** — OAuth loopback + Keychain tokens
+      + resumable upload code-complete; simulator provider is the default until
+      the user connects their own Google Desktop client (live test is user-gated).
+- [x] **Stage 5 autopilot** — idempotent scheduler (research/production/
+      snapshots), emergency stop, niche lock in spec + idea gates, catch-up.
+- [x] **Stage 6 learning + GitHub-ready** — snapshots/baselines/experiments,
+      user guide, CI, security/contributing docs, start/stop scripts.
+- [ ] FLUX.2-klein-4B benchmark completion (background track; auto-promotes)
+- [ ] Tauri desktop packaging (optional, unsigned; web app is the product form)
+- [ ] Live YouTube upload verification (needs user's Google credentials)
+
+## Explicitly not now
+- AI video generation (stills + 2.5D motion is the quality/cost sweet spot)
+- Voice cloning (requires recorded authorisation workflow first)
+- Web scraping of any kind; vidIQ has no assumed public API (manual/provider slot)

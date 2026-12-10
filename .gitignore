@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+models/
+*.sqlite3
+.env
+.DS_Store
+dist/
+apps/desktop/src-tauri/target/
+node_modules/
+*.egg-info/
+.dev-tokens.json
+*.log
+studio.log

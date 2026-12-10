@@ -1,0 +1,238 @@
+"""Deep-research & auto-study engine (WS1).
+
+Tiered by what's connected — always useful, never required:
+  Tier 0 heuristic : phrasing/niche fit only (research.score_idea)
+  Tier 1 RSS+import: competitor RSS/oEmbed polling (no key), CSV import
+  Tier 2 API       : YouTube Data API competitor analytics (when connected)
+
+Every output is provenance-labelled. Estimates are never dressed as facts.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import re
+import xml.etree.ElementTree as ET
+from collections import Counter
+
+from .research import score_idea, _words
+
+NS = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015",
+      "media": "http://search.yahoo.com/mrss/"}
+
+
+# ------------------------------------------------------------------ RSS ---
+def parse_rss_xml(xml_text: str) -> list[dict]:
+    """Parse a YouTube channel RSS/Atom feed (no API key needed).
+    Returns [{external_id, title, url, published_at}]."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    out = []
+    for entry in root.iter():
+        if not entry.tag.endswith("entry"):
+            continue
+        def txt(tag: str) -> str:
+            el = entry.find(f"atom:{tag}", NS)
+            if el is None:
+                el = entry.find(tag)
+            return (el.text or "").strip() if el is not None and el.text else ""
+        vid_el = entry.find("yt:videoId", NS)
+        ext = (vid_el.text or "").strip() if vid_el is not None and vid_el.text else ""
+        link = ""
+        for l in entry.findall("atom:link", NS):
+            if l.get("href"):
+                link = l.get("href")
+                break
+        out.append({"external_id": ext or link, "title": txt("title"), "url": link,
+                    "published_at": txt("published") or txt("updated")})
+    return [v for v in out if v["external_id"]]
+
+
+def competitor_rss_url(channel_id_or_url: str) -> str:
+    """Best-effort RSS URL from a channel URL/ID. YouTube RSS needs the UU
+    uploads-playlist ID (UC… -> UU…) or a channel_id feed; we store whatever
+    the user pastes and also accept a direct feed URL passthrough."""
+    s = channel_id_or_url.strip()
+    if s.endswith(".xml") or "feeds/videos.xml" in s:
+        return s
+    m = re.search(r"(UC[\w-]{22,})", s)
+    if m:
+        uc = m.group(1)
+        return f"https://www.youtube.com/feeds/videos.xml?channel_id={uc}"
+    return s
+
+
+def poll_competitor_rss(store, competitor: dict, timeout: float = 20.0) -> dict:
+    """Fetch + store a competitor's RSS feed. Returns summary; never raises."""
+    import httpx
+    url = competitor.get("rss_url") or competitor_rss_url(competitor.get("channel_url", ""))
+    if not url:
+        return {"ok": False, "error": "no RSS/URL configured for competitor", "competitor_id": competitor["id"]}
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True,
+                          headers={"User-Agent": "Mozilla/5.0 AutonomousYouTubeStudio"}) as c:
+            r = c.get(url)
+            r.raise_for_status()
+            videos = parse_rss_xml(r.text)
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "competitor_id": competitor["id"]}
+    for v in videos:
+        store.upsert_competitor_video(competitor["id"], v["external_id"], v["title"], v["url"],
+                                      v["published_at"], {"source": "rss", "feed_url": url})
+    return {"ok": True, "competitor_id": competitor["id"], "videos_seen": len(videos), "feed_url": url}
+
+
+# ----------------------------------------------------------------- CSV ----
+def parse_import_csv(text: str) -> list[dict]:
+    """Flexible CSV import: recognises common YouTube Studio / vidIQ-ish headers
+    (title, views, likes, comments, date, url) case-insensitively."""
+    rows = []
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+    except Exception:
+        return rows
+    if not reader.fieldnames:
+        return rows
+    norm = {fn: re.sub(r"[^a-z0-9]", "", fn.lower()) for fn in reader.fieldnames if fn}
+    def pick(row, *names):
+        for n in names:
+            key = next((k for k, v in norm.items() if v == n), None)
+            if key and row.get(key):
+                return str(row[key]).strip()
+        return ""
+    def num(s):
+        try:
+            return float(str(s).replace(",", "").replace("%", ""))
+        except Exception:
+            return None
+    for row in reader:
+        title = pick(row, "title", "videotitle", "video")
+        if not title:
+            continue
+        rows.append({
+            "title": title,
+            "url": pick(row, "url", "link", "videourl"),
+            "published_at": pick(row, "date", "publishedat", "publishdate", "publish_date"),
+            "views": num(pick(row, "views", "viewcount")),
+            "likes": num(pick(row, "likes", "likecount")),
+            "comments": num(pick(row, "comments", "commentcount")),
+            "ctr_percent": num(pick(row, "ctr", "impressionsclickthroughrate")),
+            "avg_view_duration_sec": num(pick(row, "avgviewduration", "averageduration")),
+        })
+    return rows
+
+
+def import_competitor_csv(store, competitor_id: str, text: str) -> dict:
+    rows = parse_import_csv(text)
+    for r in rows:
+        ext = r["url"] or r["title"]
+        store.upsert_competitor_video(competitor_id, ext, r["title"], r["url"],
+                                      r["published_at"], {"source": "csv-import", **r})
+    return {"imported": len(rows), "competitor_id": competitor_id}
+
+
+def import_own_metrics_csv(store, text: str) -> dict:
+    """Match imported rows to local videos by title (exact, then substring)."""
+    rows = parse_import_csv(text)
+    videos = store.list_videos(limit=500)
+    matched = 0
+    for r in rows:
+        target = None
+        for v in videos:
+            titles = [v.get("title") or "", v.get("topic") or ""]
+            if r["title"].lower() == titles[0].lower() or r["title"].lower() in titles[1].lower():
+                target = v
+                break
+        if target:
+            store.add_snapshot(target["id"], "imported", r, source="csv-import")
+            matched += 1
+    return {"rows": len(rows), "matched_videos": matched}
+
+
+# ------------------------------------------------------------ deep report -
+def topic_clusters(videos: list[dict], top_n: int = 8) -> list[dict]:
+    stop = {"the", "a", "an", "and", "of", "to", "in", "for", "how", "what", "why", "is", "are",
+            "video", "videos", "with", "your", "you"}
+    counts: Counter = Counter()
+    for v in videos:
+        for w in _words(v.get("title", "")):
+            if len(w) > 3 and w not in stop:
+                counts[w] += 1
+    return [{"term": w, "videos": n} for w, n in counts.most_common(top_n)]
+
+
+def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: list[dict],
+                         own_videos: list[dict] | None = None, target_minutes: float = 10.0) -> dict:
+    """Tier-labelled research report (blueprint §6.4)."""
+    base = score_idea(topic, niche, target_minutes)
+    tw = _words(topic)
+    related = [v for v in competitor_videos
+               if tw & _words(v.get("title", "")) and len(tw & _words(v.get("title", ""))) >= 1]
+    saturation = len(related)
+    clusters = topic_clusters(competitor_videos)
+    saturation_adj = -min(15, saturation * 1.5) if tier != "tier0-heuristic" else 0
+    score = round(base["score"] + saturation_adj + (3 if saturation else 0), 1)
+    unknowns = ["competitor view counts/velocity (needs API tier or repeated RSS observations)"]
+    if tier == "tier0-heuristic":
+        unknowns.append("competitor activity (no feed/import data yet)")
+    return {
+        "topic": topic, "niche": niche, "tier": tier,
+        "score": max(0, min(100, score)),
+        "verdict": "proceed" if score >= 55 else "weak — needs stronger angle",
+        "heuristic": base,
+        "evidence": {
+            "competitor_videos_tracked": len(competitor_videos),
+            "related_competitor_videos": saturation,
+            "related_examples": [{"title": v.get("title", ""), "url": v.get("url", ""),
+                                  "published_at": v.get("published_at", "")} for v in related[:5]],
+            "topic_clusters": clusters,
+            "own_channel_videos": len(own_videos or []),
+        },
+        "original_angle_hint": f"Address '{topic}' through the strongest recurring cluster "
+                               f"({clusters[0]['term'] if clusters else 'your niche core'}) with an angle competitors "
+                               "have not covered in their titles.",
+        "unknowns": unknowns,
+        "note": "Scores rank ideas for production; they are not view predictions.",
+    }
+
+
+def niche_discovery(seed_topics: list[str], niche: str, tier: str,
+                    competitor_videos: list[dict]) -> list[dict]:
+    ranked = []
+    for t in seed_topics:
+        r = deep_research_report(t, niche, tier, competitor_videos)
+        ranked.append({"topic": t, "score": r["score"], "verdict": r["verdict"],
+                       "related_competitor_videos": r["evidence"]["related_competitor_videos"],
+                       "tier": tier, "report": r})
+    return sorted(ranked, key=lambda x: x["score"], reverse=True)
+
+
+def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:
+    """Rule-based auto-study of own-channel results (blueprint §11)."""
+    by_video: dict[str, list[dict]] = {}
+    for s in snapshots:
+        by_video.setdefault(s["video_id"], []).append(s)
+    rows = []
+    for v in videos:
+        snaps = by_video.get(v["id"], [])
+        views = [s["metrics"].get("views") for s in snaps if s["metrics"].get("views") is not None]
+        rows.append({"video_id": v["id"], "title": v.get("title") or v.get("topic"),
+                     "status": v.get("status"), "quality_score": v.get("quality_score"),
+                     "snapshots": len(snaps), "latest_views": views[-1] if views else None})
+    with_views = [r for r in rows if r["latest_views"] is not None]
+    insights = []
+    if with_views:
+        vals = sorted(r["latest_views"] for r in with_views)
+        med = vals[len(vals) // 2]
+        for r in with_views:
+            ratio = r["latest_views"] / med if med else 0
+            if ratio >= 2:
+                insights.append(f"'{r['title']}' outperformed the channel median views 2x+ — study its topic/title/opening before replicating the pattern.")
+            elif ratio <= 0.4 and med > 0:
+                insights.append(f"'{r['title']}' lagged the median — check idea score, hook and packaging before blaming the niche.")
+    if not insights:
+        insights.append("Not enough imported/API views data yet — import a YouTube Studio CSV in Analytics or connect the API; the study engine needs observations, not guesses.")
+    return {"videos": rows, "insights": insights,
+            "note": "Rule-based hypotheses from observed data; confirm with experiments before changing strategy."}

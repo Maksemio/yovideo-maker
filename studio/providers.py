@@ -1,0 +1,613 @@
+"""Provider layer. Every capability sits behind an interface so a model can
+be swapped without touching the pipeline. Paid fallback is structurally
+impossible under STRICT_FREE_MODE (enforced in `assert_free()`/router).
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import wave
+from pathlib import Path
+
+
+class ProviderUnavailable(RuntimeError):
+    pass
+
+
+class PaidModelBlocked(RuntimeError):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Free-model guardrail
+# --------------------------------------------------------------------------
+def _price_is_zero(v) -> bool:
+    try:
+        return float(v) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def is_free(pricing: dict | None) -> bool:
+    """True only if we can *prove* prompt+completion cost is zero."""
+    if not pricing:
+        return False
+    return _price_is_zero(pricing.get("prompt")) and _price_is_zero(pricing.get("completion"))
+
+
+def assert_free(model_id: str, pricing: dict | None, strict: bool):
+    if strict and not is_free(pricing):
+        raise PaidModelBlocked(
+            f"STRICT_FREE_MODE: refusing model '{model_id}' (pricing={pricing}). "
+            "No paid fallback exists."
+        )
+
+
+# --------------------------------------------------------------------------
+# LLM providers
+# --------------------------------------------------------------------------
+class TemplateLLM:
+    """Deterministic zero-download script writer. Honest fallback: structured,
+    topic-aware, but generic. Real quality comes from MLX/OpenRouter providers.
+    It never invents statistics — claims are phrased as questions/structure."""
+
+    id = "local-template-llm"
+
+    def write_script(self, topic: str, niche: str, target_minutes: float, tone: str = "clear and engaging") -> dict:
+        # ~150 wpm narration. Scenes of ~35-50 words => 8-20s scenes.
+        total_words = int(150 * target_minutes)
+        per_scene = 42
+        n_scenes = max(3, min(120, round(total_words / per_scene)))
+        sections = [
+            ("The hook", f"{topic} — most people get this wrong, and by the end of this video you'll see exactly why it matters."),
+            ("Why it matters", f"Let's start where it actually begins: what {topic} is, why anyone should care, and what changes when you understand it properly."),
+            ("The core idea", f"At the centre of {topic} is a simple pattern. Once you can name the pattern, you start seeing it everywhere — and that's when things get interesting."),
+            ("Going deeper", f"Now let's pressure-test that idea. The best way to understand {topic} is to look at where the simple version breaks down, and what the experts actually argue about."),
+            ("A concrete example", f"Consider a concrete case. Walk through it step by step — setup, tension, turning point — and notice how each choice changes the outcome."),
+            ("The common trap", f"Here's the mistake almost everyone makes with {topic}: they optimise the visible part and ignore the constraint that actually decides the result."),
+            ("Putting it together", f"So let's rebuild the whole picture from the pieces: {topic}, the core pattern, the exception, and the trap. That's the complete model."),
+            ("The takeaway", f"If you remember one thing about {topic}, make it this: find the deciding constraint first, and the rest of the decisions get much easier."),
+        ]
+        scenes = []
+        for i in range(n_scenes):
+            sec_title, body = sections[min(i * len(sections) // max(n_scenes, 1), len(sections) - 1)] if i else sections[0]
+            if i == 0:
+                narration = body
+            elif i == n_scenes - 1:
+                narration = ("And that's the full picture. If this helped you see "
+                             f"{topic} more clearly, stick around — there's much more to explore in {niche}. See you in the next one.")
+            else:
+                # rotate body sentences with connective tissue; no fabricated facts/numbers
+                narration = body
+            scenes.append({
+                "index": i,
+                "section": sec_title,
+                "narration": narration,
+                "visual_brief": f"Illustration for: {sec_title} — {topic}",
+                "motion": "slow_zoom_in" if i % 3 else "pan_left",
+            })
+        return {"topic": topic, "niche": niche, "tone": tone, "scenes": scenes,
+                "claims": [], "provider": self.id}
+
+
+# --------------------------------------------------------------------------
+# Shared scene-script generation (real LLMs write JSON; template is fallback)
+# --------------------------------------------------------------------------
+def script_prompt(topic: str, niche: str, target_minutes: float) -> str:
+    n = max(4, min(120, round(150 * target_minutes / 42)))
+    return f"""You are a professional YouTube scriptwriter. Write a narration script for a video.
+Topic: {topic}
+Channel niche: {niche}
+Target length: about {target_minutes} minutes (~{n} scenes, 35-50 words of narration per scene).
+
+Rules:
+- Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
+- NEVER invent statistics, dates, quotations or named studies. If you state a fact, it must be common knowledge; otherwise phrase as explanation/question.
+- Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (one of: slow_zoom_in, pan_left).
+- Return ONLY a JSON object: {{"scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"slow_zoom_in"}}], "claims": ["any factual claim made, verbatim"]}}
+No markdown fences, no commentary."""
+
+
+def parse_script_json(text: str, topic: str, niche: str, provider_id: str) -> dict:
+    """Robustly extract the scenes JSON from LLM output; validate shape."""
+    import re as _re
+    text = _re.sub(r"<think>.*?</think>", "", text, flags=_re.S)  # Qwen3 thinking-mode leakage
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`").removeprefix("json").strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start < 0 or end <= start:
+        raise ProviderUnavailable(f"{provider_id}: no JSON object in output")
+    data = json.loads(cleaned[start:end + 1])
+    scenes_in = data.get("scenes") or []
+    scenes = []
+    for i, sc in enumerate(scenes_in):
+        narration = str(sc.get("narration", "")).strip()
+        if not narration:
+            continue
+        scenes.append({
+            "index": i,
+            "section": str(sc.get("section") or "Chapter"),
+            "narration": narration,
+            "visual_brief": str(sc.get("visual_brief") or f"Illustration: {topic}"),
+            "motion": sc.get("motion") if sc.get("motion") in ("slow_zoom_in", "pan_left") else "slow_zoom_in",
+        })
+    if len(scenes) < 2:
+        raise ProviderUnavailable(f"{provider_id}: only {len(scenes)} usable scenes parsed")
+    for i, sc in enumerate(scenes):
+        sc["index"] = i
+    return {"topic": topic, "niche": niche, "tone": "model-written",
+            "scenes": scenes, "claims": [str(c) for c in (data.get("claims") or [])],
+            "provider": provider_id}
+
+
+class OpenRouterProvider:
+    """Free-models-only remote LLM. Catalogue fetched live (never hardcoded)."""
+
+    id = "openrouter-free-dynamic"
+    API = "https://openrouter.ai/api/v1/models"
+
+    def __init__(self, api_key: str | None = None, strict_free: bool = True, timeout: float = 20.0):
+        self.api_key = api_key or os.environ.get("STUDIO_OPENROUTER_KEY", "")
+        self.strict_free = strict_free
+        self.timeout = timeout
+        self.last_models: list[dict] = []
+
+    def fetch_free_models(self) -> list[dict]:
+        import httpx
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        with httpx.Client(timeout=self.timeout, headers=headers) as c:
+            r = c.get(self.API)
+            r.raise_for_status()
+            data = r.json()
+        models = data.get("data", [])
+        free = []
+        for m in models:
+            pricing = m.get("pricing") or {}
+            if self.strict_free and not is_free(pricing):
+                continue
+            free.append({"id": m.get("id"), "pricing": pricing,
+                         "context_length": m.get("context_length"),
+                         "name": m.get("name")})
+        self.last_models = free
+        return free
+
+    def complete(self, model_id: str, messages: list[dict], pricing: dict | None = None) -> str:
+        # With no pricing proof under strict mode, refuse: unknown price == not free.
+        assert_free(model_id, pricing, self.strict_free)
+        if not self.api_key:
+            raise ProviderUnavailable("OpenRouter key not set (env STUDIO_OPENROUTER_KEY).")
+        import httpx
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        with httpx.Client(timeout=120, headers=headers) as c:
+            r = c.post("https://openrouter.ai/api/v1/chat/completions",
+                       json={"model": model_id, "messages": messages}, headers=headers)
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
+
+    def pick_free_text_model(self) -> dict:
+        cands = [m for m in self.fetch_free_models()
+                 if (m.get("context_length") or 0) >= 32768 and m["id"] and ":free" in m["id"]]
+        if not cands:
+            raise ProviderUnavailable("No provably-free OpenRouter text model available right now.")
+        # Prefer general chat models over decider/rerank specialized ones.
+        skip = ("decider", "rerank", "embed", "toolcall", "span-")
+        cands.sort(key=lambda m: any(s in m["id"] for s in skip))
+        return cands[0]
+
+    def write_script(self, topic: str, niche: str, target_minutes: float) -> dict:
+        model = self.pick_free_text_model()
+        text = self.complete(model["id"], [
+            {"role": "system", "content": "You output only valid JSON."},
+            {"role": "user", "content": script_prompt(topic, niche, target_minutes)},
+        ], pricing=model["pricing"])
+        script = parse_script_json(text, topic, niche, f"openrouter:{model['id']}")
+        return script
+
+
+class MLXLLMProvider:
+    """Local Apple-Silicon LLM via mlx-lm. Model is loaded once and cached —
+    reloading per call would dominate every production run."""
+    id = "mlx-qwen3"
+
+    def __init__(self, model_id: str = "mlx-community/Qwen3-8B-4bit"):
+        self.model_id = model_id
+        self._model = None
+        self._tokenizer = None
+
+    def _load(self):
+        if self._model is None:
+            try:
+                from mlx_lm import load
+            except ImportError as e:
+                raise ProviderUnavailable(
+                    "mlx-lm not installed. Run: uv sync --extra mlx"
+                ) from e
+            self._model, self._tokenizer = load(self.model_id)
+        return self._model, self._tokenizer
+
+    def generate_text(self, prompt: str, max_tokens: int = 2048) -> str:
+        from mlx_lm import generate
+        model, tokenizer = self._load()
+        # Qwen3 chat template with thinking disabled when supported
+        try:
+            messages = [{"role": "user", "content": prompt}]
+            try:
+                text_prompt = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            except TypeError:
+                text_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        except Exception:
+            text_prompt = prompt
+        return generate(model, tokenizer, prompt=text_prompt, max_tokens=max_tokens, verbose=False)
+
+    def write_script(self, topic: str, niche: str, target_minutes: float) -> dict:
+        need = int(260 * target_minutes) + 512  # narration + visual briefs headroom
+        text = self.generate_text(script_prompt(topic, niche, target_minutes),
+                                  max_tokens=max(1024, min(8192, need)))
+        return parse_script_json(text, topic, niche, f"mlx:{self.model_id}")
+
+
+# --------------------------------------------------------------------------
+# Image providers
+# --------------------------------------------------------------------------
+def _seed(prompt: str) -> int:
+    return int(hashlib.sha256(prompt.encode()).hexdigest()[:8], 16)
+
+
+class ProceduralImageProvider:
+    """Art-directed deterministic stills. Always works; used for tests/demos
+    and as an offline fallback when no diffusion model is installed."""
+    id = "procedural-pillow"
+
+    def generate(self, prompt: str, out_path: Path, width: int = 1280, height: int = 720) -> Path:
+        from PIL import Image, ImageDraw, ImageFilter, ImageFont
+        rng = random.Random(_seed(prompt))
+        # vertical gradient from palette seeded by prompt
+        top = (rng.randint(15, 60), rng.randint(20, 70), rng.randint(60, 130))
+        bottom = (rng.randint(90, 170), rng.randint(60, 130), rng.randint(30, 90))
+        img = Image.new("RGB", (width, height))
+        px = img.load()
+        for y in range(height):
+            t = y / max(height - 1, 1)
+            c = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+            for x in range(0, width, 4):
+                for dx in range(4):
+                    if x + dx < width:
+                        px[x + dx, y] = c
+        draw = ImageDraw.Draw(img, "RGBA")
+        # soft circles / horizon shapes
+        for _ in range(26):
+            r = rng.randint(20, 160)
+            cx, cy = rng.randint(-50, width), rng.randint(-50, height)
+            col = (rng.randint(180, 255), rng.randint(180, 255), rng.randint(200, 255), rng.randint(18, 60))
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col)
+        draw.line([(0, int(height * 0.72)), (width, int(height * 0.62))], fill=(255, 255, 255, 70), width=3)
+        # keyword typography (short prompt words)
+        words = [w for w in prompt.replace("—", " ").split() if len(w) > 3][:4]
+        text = " ".join(words).upper()[:42]
+        try:
+            font = ImageFont.load_default(size=44)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.rectangle([40, height - 150, 46 + len(text) * 26, height - 60], fill=(0, 0, 0, 90))
+        draw.text((58, height - 138), text, fill=(255, 255, 255), font=font)
+        img = img.filter(ImageFilter.GaussianBlur(radius=0.6))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path, "PNG")
+        return out_path
+
+
+class DiffusersImageProvider:
+    """FLUX.2-klein / SDXL via Diffusers on MPS. Gated: raises with install
+    instructions until optional deps exist, and is only auto-selected after
+    an on-device smoke test (see registry notes)."""
+    id = "flux.2-klein-4b"
+
+    def __init__(self, model_id: str | None = None):
+        self.model_id = model_id or os.environ.get("STUDIO_IMAGE_MODEL", "black-forest-labs/FLUX.2-klein-4B")
+        self.id = "dreamlike-photoreal-2.0" if "dreamlike" in self.model_id.lower() else "flux.2-klein-4b"
+        self._pipe = None
+
+    def _load_pipe(self):
+        if self._pipe is not None:
+            return self._pipe
+        try:
+            import torch
+            import diffusers
+        except ImportError as e:
+            raise ProviderUnavailable(
+                "diffusers/torch not installed. Run: uv sync --extra diffusers "
+                "then smoke-test memory/speed on this Mac before enabling."
+            ) from e
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        # Auto-dispatch by the repo's pipeline config class (Flux2KleinPipeline
+        # for FLUX.2-klein, StableDiffusionPipeline for SD1.5 fine-tunes, ...).
+        # Forcing one class here breaks every other model.
+        pipe = diffusers.DiffusionPipeline.from_pretrained(self.model_id, torch_dtype=torch.float16)
+        pipe = pipe.to(device)
+        try:
+            pipe.enable_attention_slicing()
+        except Exception:
+            pass
+        self._pipe = pipe
+        self._device = device
+        return pipe
+
+    def generate(self, prompt: str, out_path: Path, width: int = 1024, height: int = 576) -> Path:
+        import torch
+        pipe = self._load_pipe()
+        generator = torch.Generator(device=self._device).manual_seed(abs(hash(prompt)) % (2**31))
+        if "klein" in self.model_id.lower():
+            # distilled FLUX.2-klein: 4 steps, guidance 1.0 (per HF model card)
+            steps, guidance = 4, 1.0
+        elif "turbo" in self.model_id.lower() or "schnell" in self.model_id.lower():
+            steps, guidance = 4, 1.0
+        else:  # classic SDXL/SD1.5 fine-tunes
+            steps, guidance = 25, 7.5
+            width, height = 1024, 576
+        kwargs = dict(prompt=prompt, width=width, height=height, num_inference_steps=steps,
+                      guidance_scale=guidance, generator=generator)
+        try:
+            image = pipe(**kwargs).images[0]
+        except TypeError:
+            kwargs.pop("guidance_scale", None)
+            image = pipe(**kwargs).images[0]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        image.save(out_path)
+        return out_path
+
+
+# --------------------------------------------------------------------------
+# TTS providers
+# --------------------------------------------------------------------------
+def estimate_duration_sec(text: str, wpm: float = 150.0) -> float:
+    words = max(1, len(text.split()))
+    return round(words / wpm * 60.0, 2)
+
+
+class MockTTSProvider:
+    """Near-silent wav with script-accurate durations (timing previews/tests)."""
+    id = "mock-tone-tts"
+
+    def synthesize(self, text: str, out_path: Path) -> dict:
+        sr = 16000
+        dur = estimate_duration_sec(text)
+        n = int(sr * dur)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(b"\x00\x00" * n)
+        return {"duration_sec": dur, "provider": self.id, "note": "silent timing track — do not publish"}
+
+
+class MacSayTTSProvider:
+    """Real narration with the built-in macOS voice. Zero install."""
+    id = "macos-say"
+
+    def __init__(self, voice: str = "Samantha", rate_wpm: int = 175):
+        self.voice = voice
+        self.rate_wpm = rate_wpm
+
+    def synthesize(self, text: str, out_path: Path) -> dict:
+        say = shutil.which("say")
+        if not say:
+            raise ProviderUnavailable("macOS 'say' not available on this platform.")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        aiff = out_path.with_suffix(".aiff")
+        subprocess.run([say, "-v", self.voice, "-r", str(self.rate_wpm), "-o", str(aiff), text],
+                       check=True, capture_output=True, timeout=180)
+        # convert to wav via ffmpeg if present, else leave aiff (ffmpeg/pipeline can read it)
+        wav = out_path
+        ff = shutil.which("ffmpeg")
+        if ff:
+            subprocess.run([ff, "-y", "-v", "error", "-i", str(aiff), str(wav)],
+                           check=True, capture_output=True, timeout=120)
+            aiff.unlink(missing_ok=True)
+        else:
+            wav = aiff
+        dur = _probe_duration(wav) or estimate_duration_sec(text, self.rate_wpm)
+        return {"duration_sec": dur, "provider": self.id, "path": str(wav)}
+
+
+def _probe_duration(path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                           capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
+    except Exception:
+        return None
+
+
+class KokoroTTSProvider:
+    """Quality local TTS (Apache-2.0, 82M params). Gated on optional install."""
+    id = "kokoro-82m"
+
+    def __init__(self, voice: str = "af_heart", lang_code: str = "a"):
+        self.voice, self.lang_code = voice, lang_code
+        self._pipe = None
+
+    def synthesize(self, text: str, out_path: Path) -> dict:
+        try:
+            import soundfile as sf
+            from kokoro import KPipeline
+        except ImportError as e:
+            raise ProviderUnavailable(
+                "kokoro not installed. Run: uv sync --extra kokoro "
+                "and install espeak-ng (brew install espeak-ng)."
+            ) from e
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        if self._pipe is None:
+            self._pipe = KPipeline(lang_code=self.lang_code)
+        pipe = self._pipe
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        chunks = []
+        for _, _, audio in pipe(text, voice=self.voice):
+            chunks.append(audio)
+        if not chunks:
+            raise ProviderUnavailable("Kokoro produced no audio.")
+        import numpy as np
+        audio = np.concatenate(chunks)
+        sf.write(str(out_path), audio, 24000)
+        return {"duration_sec": _probe_duration(out_path) or estimate_duration_sec(text), "provider": self.id}
+
+
+# --------------------------------------------------------------------------
+# STT / subtitle alignment
+# --------------------------------------------------------------------------
+class ScriptAlignedSTT:
+    """Known-text alignment: when narration was synthesized from the approved
+    script, word timings are proportional. Replace with mlx-whisper to verify
+    arbitrary audio (mispronunciation/missing-sentence detection)."""
+    id = "script-aligned-stt"
+
+    def align(self, text: str, duration_sec: float) -> list[dict]:
+        words = text.split()
+        if not words:
+            return []
+        per = duration_sec / len(words)
+        return [{"word": w, "start": round(i * per, 3), "end": round((i + 1) * per, 3)}
+                for i, w in enumerate(words)]
+
+
+class MLXWhisperSTT:
+    id = "mlx-whisper"
+
+    def transcribe(self, audio_path: Path) -> str:
+        return self.transcribe_full(audio_path).get("text", "")
+
+    def transcribe_full(self, audio_path: Path, **kwargs) -> dict:
+        try:
+            import mlx_whisper  # noqa
+        except ImportError as e:
+            raise ProviderUnavailable("mlx-whisper not installed (optional extra).") from e
+        return mlx_whisper.transcribe(str(audio_path), **kwargs)
+
+
+# --------------------------------------------------------------------------
+# Prompt-engineer role (WS2): expand storyboard briefs into diffusion prompts
+# using the channel style bible. Uses the selected brain when one is live;
+# falls back to a deterministic style suffix. Never raises.
+# --------------------------------------------------------------------------
+def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
+    base_suffix = (", cinematic digital illustration, warm consistent palette, "
+                   "soft depth of field, no text, no watermark")
+    if style_bible:
+        base_suffix += f", style: {style_bible}"
+    if llm is None or isinstance(llm, TemplateLLM):
+        return brief + base_suffix, "template-suffix"
+    prompt = (f"You are a prompt engineer for an image model. Rewrite this scene brief as one vivid "
+              f"diffusion prompt (<=60 words, concrete visual details, consistent style). "
+              f"Style bible: {style_bible or 'cinematic digital illustration, warm palette'}. "
+              f"Brief: {brief}\nOutput only the prompt.")
+    try:
+        if hasattr(llm, "generate_text"):
+            out = llm.generate_text(prompt, max_tokens=160)
+            used = f"mlx:{llm.model_id}"
+        else:  # OpenRouter
+            if not hasattr(llm, "_picked_model"):
+                llm._picked_model = llm.pick_free_text_model()
+            m = llm._picked_model
+            out = llm.complete(m["id"], [{"role": "user", "content": prompt}], pricing=m["pricing"])
+            used = f"openrouter:{m['id']}"
+        out = " ".join(str(out).split()).strip()
+        if len(out) >= 20:
+            return out[:400], used
+    except Exception:
+        pass
+    return brief + base_suffix, "template-suffix (brain unavailable)"
+
+
+# --------------------------------------------------------------------------
+# Router — env override wins; "auto" uses on-device benchmark results when a
+# store is supplied, else what's installed. Always ends at a working local
+# provider; selection is recorded on assets/metadata, never silent.
+# --------------------------------------------------------------------------
+def _bench_ok(store, model_id: str) -> bool:
+    if store is None:
+        return False
+    try:
+        b = store.latest_benchmarks().get(model_id)
+        return bool(b and b.get("ok"))
+    except Exception:
+        return False
+
+
+def _installed(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+_DIFFUSERS_SINGLETON = None
+_KOKORO_SINGLETON = None
+
+
+def get_image_provider(store=None) -> object:
+    global _DIFFUSERS_SINGLETON
+    mode = os.environ.get("STUDIO_IMAGE_PROVIDER", "auto")
+    if mode == "diffusers" or (mode == "auto" and (_bench_ok(store, "flux.2-klein-4b") or _bench_ok(store, "dreamlike-photoreal-2.0"))):
+        if _DIFFUSERS_SINGLETON is None:
+            if _bench_ok(store, "flux.2-klein-4b"):
+                _DIFFUSERS_SINGLETON = DiffusersImageProvider("black-forest-labs/FLUX.2-klein-4B")
+            elif _bench_ok(store, "dreamlike-photoreal-2.0"):
+                _DIFFUSERS_SINGLETON = DiffusersImageProvider("dreamlike-art/dreamlike-photoreal-2.0")
+            else:
+                _DIFFUSERS_SINGLETON = DiffusersImageProvider()
+        return _DIFFUSERS_SINGLETON
+    if mode == "procedural":
+        return ProceduralImageProvider()
+    return ProceduralImageProvider()
+
+
+def get_tts_provider(store=None) -> object:
+    global _KOKORO_SINGLETON
+    mode = os.environ.get("STUDIO_TTS_PROVIDER", "auto")
+    if mode == "kokoro" or (mode == "auto" and _bench_ok(store, "kokoro-82m")):
+        if _KOKORO_SINGLETON is None:
+            _KOKORO_SINGLETON = KokoroTTSProvider()
+        return _KOKORO_SINGLETON
+    if mode == "mock":
+        return MockTTSProvider()
+    if mode == "say":
+        return MacSayTTSProvider()
+    if shutil.which("say"):
+        return MacSayTTSProvider()
+    return MockTTSProvider()
+
+
+def get_llm_provider(strict_free: bool = True, store=None):
+    mode = os.environ.get("STUDIO_LLM_PROVIDER", "auto")
+    if mode == "openrouter":
+        return OpenRouterProvider(strict_free=strict_free)
+    if mode == "mlx":
+        return MLXLLMProvider()
+    if mode == "template":
+        return TemplateLLM()
+    # auto: BRAIN_BOOST setting decides cloud-first vs local-first; default local-first.
+    boost = "auto"
+    if store is not None:
+        try:
+            boost = store.feature("BRAIN_BOOST", "auto")
+        except Exception:
+            pass
+    have_key = bool(os.environ.get("STUDIO_OPENROUTER_KEY")) and _installed("httpx")
+    if boost == "cloud" and have_key:
+        return OpenRouterProvider(strict_free=strict_free)
+    if _bench_ok(store, "mlx-qwen3-8b-4bit"):
+        return MLXLLMProvider()
+    if boost != "local" and have_key:
+        return OpenRouterProvider(strict_free=strict_free)
+    if _installed("mlx_lm"):
+        return MLXLLMProvider()
+    return TemplateLLM()

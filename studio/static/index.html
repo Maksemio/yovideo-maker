@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en" data-theme="deep-dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autonomous YouTube Studio</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><div class="logo">▶</div><div><strong>Studio</strong><span>Autonomous YouTube</span></div></div>
+    <nav id="nav">
+      <button data-view="overview" class="active">Overview</button>
+      <button data-view="wizard">Setup Wizard</button>
+      <button data-view="studio">AI Studio</button>
+      <button data-view="queue">Production Queue</button>
+      <button data-view="research">Research</button>
+      <button data-view="autopilot">Autopilot</button>
+      <button data-view="videos">Library</button>
+      <button data-view="analytics">Analytics</button>
+      <button data-view="strategy">Strategy &amp; Learning</button>
+      <button data-view="models">Models &amp; Hardware</button>
+      <button data-view="health">System Health</button>
+      <button data-view="settings">Settings</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="freeBadge" class="badge ok">STRICT_FREE_MODE ●</div>
+      <div id="healthLine" class="muted small">checking backend…</div>
+    </div>
+  </aside>
+
+  <main>
+    <!-- ======================= OVERVIEW ======================= -->
+    <section class="view" id="view-overview">
+      <h1>Overview</h1><p class="muted">Your local production command centre. Everything runs on this Mac — connections only add depth.</p>
+      <div id="wizardBanner" class="panel hidden" style="border-color:var(--accent)">
+        <strong>Finish setup once:</strong> channel, niche, voice, autonomy and optional connections.
+        <button class="primary" style="margin-left:10px" onclick="go('wizard')">Open Setup Wizard</button>
+        <button onclick="skipWizard()" style="margin-left:6px">Skip for now</button>
+      </div>
+      <div class="cards" id="dashCards"></div>
+      <div class="panel"><h2>Hardware profile</h2><div id="hwPanel"><p class="muted">Probing…</p></div></div>
+      <div class="panel"><h2>Recent jobs</h2><div id="recentJobs"><p class="muted">No jobs yet.</p></div></div>
+    </section>
+
+    <!-- ======================= WIZARD ======================= -->
+    <section class="view hidden" id="view-wizard">
+      <h1>Setup Wizard</h1><p class="muted">Configure once. Every step is skippable — the studio works fully local with zero connections.</p>
+      <form id="wizardForm" class="panel form">
+        <h2>1 · Channel</h2>
+        <label>Channel name<input name="name" placeholder="My Channel"></label>
+        <label>Niche<input name="niche" placeholder="science explained"></label>
+        <label>Language<input name="language" value="en"></label>
+        <h2>2 · Brand &amp; voice</h2>
+        <label>Visual style (style bible)<input name="visual_style" placeholder="cinematic digital illustration, warm palette"></label>
+        <label>Narrator voice<input name="voice" placeholder="af_heart (Kokoro) / Samantha (macOS)"></label>
+        <label>Palette<input name="palette" placeholder="#5b8cff, #ffb86b"></label>
+        <h2>3 · First ideas (optional)</h2>
+        <label>Seed topics, one per line<textarea name="seeds" rows="3" placeholder="How gravity works explained for beginners"></textarea></label>
+        <h2>4 · Autonomy &amp; publishing</h2>
+        <label class="check"><input type="checkbox" name="autopilot"> Enable Autopilot scheduler (studies + produces on schedule)</label>
+        <label class="check"><input type="checkbox" name="autoupload" checked> Auto-upload when YouTube is connected (QC must pass; private unless visibility says public)</label>
+        <label>Visibility after upload
+          <select name="visibility"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+        <label class="check"><input type="checkbox" name="strict" checked> STRICT_FREE_MODE — only verified-free/local models, paid fallback impossible</label>
+        <p class="muted small">YouTube and OpenRouter connection are optional and can be added any time in Settings. Skipping them is fine — research falls back to RSS/import, the brain stays local, publishing exports locally.</p>
+        <button class="primary" type="submit">Save setup &amp; open dashboard</button>
+        <span id="wizardMsg" class="muted"></span>
+      </form>
+    </section>
+
+    <!-- ======================= STUDIO ======================= -->
+    <section class="view hidden" id="view-studio">
+      <h1>AI Studio</h1><p class="muted">Manual production: research gate → script → storyboard → visuals → voice → render → QC → export/publish.</p>
+      <form id="produceForm" class="panel form">
+        <label>Video topic<input name="topic" required placeholder="Why the Moon has phases, explained for beginners"></label>
+        <label>Niche<input name="niche" placeholder="science explained"></label>
+        <label>Target length (minutes)<input name="minutes" type="number" step="0.5" min="0.5" value="5"></label>
+        <label class="check"><input type="checkbox" name="force"> Force even if the idea score is weak</label>
+        <button class="primary" type="submit">Produce video</button>
+        <p id="produceMsg" class="muted"></p>
+      </form>
+      <div class="panel"><h2>Pipeline</h2>
+        <div class="pipeline"><span>Research</span><i>→</i><span>Script</span><i>→</i><span>Fact-check</span><i>→</i><span>Storyboard</span><i>→</i><span>Visuals</span><i>→</i><span>Voice</span><i>→</i><span>Verify</span><i>→</i><span>Render</span><i>→</i><span>QC</span><i>→</i><span>Publish/Export</span></div>
+        <p class="muted small">Edit any script or regenerate any scene from the Production Queue.</p>
+      </div>
+    </section>
+
+    <!-- ======================= QUEUE ======================= -->
+    <section class="view hidden" id="view-queue">
+      <h1>Production Queue</h1><p class="muted">Durable, checkpointed jobs. A crash or sleep resumes — never restarts, never duplicates.</p>
+      <div id="queueList"><p class="muted">No jobs yet.</p></div>
+      <div id="scriptEditor" class="panel hidden">
+        <h2>Script editor</h2><p class="muted small">Edit narration per scene, save to re-render downstream stages. Regenerate a scene image after saving.</p>
+        <div id="sceneRows"></div>
+        <button class="primary" id="saveScriptBtn">Save script &amp; re-queue render</button>
+        <span id="scriptMsg" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- ======================= RESEARCH ======================= -->
+    <section class="view hidden" id="view-research">
+      <h1>Research — auto-study engine</h1>
+      <p class="muted">Tier 1 (no key): competitor RSS polling + CSV import. Tier 2 (API connected): view-velocity analytics. Tier shown on every report. Local heuristic always available.</p>
+
+      <div class="panel form">
+        <h2>Competitors</h2>
+        <label>Name<input id="compName" placeholder="Competitor channel"></label>
+        <label>Channel URL or ID<input id="compUrl" placeholder="https://youtube.com/@channel or UC…"></label>
+        <label>RSS URL (optional override)<input id="compRss" placeholder="https://www.youtube.com/feeds/videos.xml?channel_id=UC…"></label>
+        <button class="primary" id="addCompBtn" type="button">Add competitor</button>
+        <div id="compList"></div>
+        <button id="pollAllBtn" type="button">Poll all RSS feeds now</button>
+        <span id="pollMsg" class="muted"></span>
+      </div>
+
+      <div class="panel form">
+        <h2>Topic research report</h2>
+        <label>Topic<input id="resTopic" placeholder="How gravity works explained for beginners"></label>
+        <label>Niche<input id="resNiche" placeholder="science explained"></label>
+        <label class="check"><input type="checkbox" id="resQueue"> Queue as idea if score passes</label>
+        <button class="primary" id="resBtn" type="button">Generate deep research report</button>
+        <pre id="resOut" class="report"></pre>
+      </div>
+
+      <div class="panel form">
+        <h2>Niche discovery</h2>
+        <label>Seed topics, one per line<textarea id="nicheSeeds" rows="3"></textarea></label>
+        <button class="primary" id="nicheBtn" type="button">Rank niches/topics</button>
+        <div id="nicheOut"></div>
+      </div>
+
+      <div class="panel form">
+        <h2>Import data (CSV)</h2>
+        <label>Competitor CSV<select id="importCompSel"></select></label>
+        <input type="file" id="compCsvFile" accept=".csv">
+        <label style="margin-top:10px">Own-channel metrics CSV (Studio export)<input type="file" id="ownCsvFile" accept=".csv"></label>
+        <p class="muted small">Columns recognised flexibly: title, views, likes, comments, date, url, ctr…</p>
+        <span id="importMsg" class="muted"></span>
+      </div>
+
+      <div class="panel"><h2>Idea queue &amp; recent reports</h2><div id="ideaList"></div></div>
+    </section>
+
+    <!-- ======================= AUTOPILOT ======================= -->
+    <section class="view hidden" id="view-autopilot">
+      <h1>Autopilot</h1><p class="muted">The studio studies, researches, produces and publishes/exports on a schedule — within the toggles below. A sleeping Mac pauses; cycles catch up idempotently on wake.</p>
+      <div class="panel form" id="featureForm">
+        <label class="check"><input type="checkbox" data-feature="AUTOPILOT_ENABLED"> Autopilot scheduler enabled</label>
+        <label class="check"><input type="checkbox" data-feature="AUTO_UPLOAD"> Auto-upload (when YouTube connected; QC must pass)</label>
+        <label>Visibility after upload
+          <select data-feature="VISIBILITY"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+        <label>Research depth
+          <select data-feature="RESEARCH_TIER"><option value="auto">Auto (best available)</option><option value="heuristic">Local heuristic only</option><option value="rss-import">RSS + import (no key)</option><option value="api">API deep research</option></select></label>
+        <label>Brain
+          <select data-feature="BRAIN_BOOST"><option value="auto">Local first, cloud boost when key present</option><option value="local">Local only (MLX/template)</option><option value="cloud">Cloud-first free models</option></select></label>
+        <label class="check"><input type="checkbox" data-feature="STRICT_FREE_MODE"> STRICT_FREE_MODE — verified-free/local models only</label>
+        <button class="primary" id="tickBtn" type="button">Run due cycles now</button>
+        <button id="emergencyBtn" type="button" style="border-color:var(--bad);color:var(--bad)">⛔ Emergency stop autopilot</button>
+        <span id="apMsg" class="muted"></span>
+      </div>
+      <div class="panel form">
+        <h2>Schedules</h2>
+        <label>Cycle kind<select id="schedKind"><option value="research">Research (poll competitors)</option><option value="production">Production (best queued idea)</option><option value="snapshots">Snapshots (learning checkpoints)</option></select></label>
+        <label>Interval (hours)<input id="schedHours" type="number" value="48" min="1"></label>
+        <button class="primary" id="addSchedBtn" type="button">Save schedule</button>
+        <div id="schedList"></div>
+      </div>
+    </section>
+
+    <!-- ======================= LIBRARY ======================= -->
+    <section class="view hidden" id="view-videos">
+      <h1>Content Library</h1><p class="muted">Rendered videos with QC, verification, chapters and publish state. Publish exports locally first — upload only if connected + toggled.</p>
+      <div id="videoList" class="video-grid"><p class="muted">No videos yet — produce one in AI Studio.</p></div>
+    </section>
+
+    <!-- ======================= ANALYTICS ======================= -->
+    <section class="view hidden" id="view-analytics">
+      <h1>Analytics — auto-study of your channel</h1>
+      <p class="muted">Baselines and hypotheses from observed data only. Import a YouTube Studio CSV (Research tab) or connect the API; until then the study engine says so honestly.</p>
+      <div class="panel"><h2>Insights</h2><div id="analyticsInsights"></div></div>
+      <div class="panel"><h2>Per-video</h2><div id="analyticsVideos"></div></div>
+    </section>
+
+    <!-- ======================= STRATEGY ======================= -->
+    <section class="view hidden" id="view-strategy">
+      <h1>Strategy &amp; Learning</h1>
+      <p class="muted">Controlled experiments: one variable at a time, recorded hypothesis → observation → decision. Niche changes need 30–90 days of evidence and your approval.</p>
+      <form id="expForm" class="panel form">
+        <label>Hypothesis<input name="hypothesis" required placeholder="Shorter intros (≤10s) improve first-30s retention"></label>
+        <label>Changed variable<input name="changed" placeholder="intro length"></label>
+        <label>Expected result<input name="expected" placeholder="+10% avg view duration"></label>
+        <button class="primary" type="submit">Record experiment</button>
+      </form>
+      <div id="expList"></div>
+    </section>
+
+    <!-- ======================= MODELS ======================= -->
+    <section class="view hidden" id="view-models">
+      <h1>Models &amp; Hardware</h1><p class="muted">Registry with licences and RAM budgets. Heavy models are never auto-downloaded — benchmarks decide.</p>
+      <div class="panel"><table id="modelTable"><thead><tr><th>Kind</th><th>Model</th><th>Provider</th><th>RAM</th><th>Licence</th></tr></thead><tbody></tbody></table></div>
+      <div class="panel"><h2>On-device benchmarks (this Mac)</h2>
+        <button class="primary" id="benchBtn" type="button">Benchmark LLM now</button>
+        <table id="benchTable" style="margin-top:12px"><thead><tr><th>Model</th><th>Status</th><th>Measured</th></tr></thead><tbody></tbody></table>
+        <p class="muted small">Full set: <code>studio benchmark</code> — auto-selection uses these results. FLUX promotes automatically once its benchmark passes.</p>
+      </div>
+      <div class="panel"><h2>OpenRouter free models (live catalogue)</h2>
+        <button id="orBtn" class="primary" type="button">Refresh free catalogue</button>
+        <div id="orList" class="muted small" style="margin-top:10px">Only models proven free (prompt = completion = 0) are eligible under STRICT_FREE_MODE. Add a key in Settings to use them as the cloud brain boost.</div>
+      </div>
+    </section>
+
+    <!-- ======================= HEALTH ======================= -->
+    <section class="view hidden" id="view-health">
+      <h1>System Health</h1><p class="muted">Backend, disk, models, quotas, failed jobs — diagnosed locally, exportable.</p>
+      <div class="cards" id="healthCards"></div>
+      <div class="panel"><h2>Recent failures</h2><div id="healthErrors"></div></div>
+      <div class="panel"><button class="primary" id="diagBtn" type="button">Download diagnostics (JSON)</button></div>
+    </section>
+
+    <!-- ======================= SETTINGS ======================= -->
+    <section class="view hidden" id="view-settings">
+      <h1>Settings</h1>
+      <div class="panel form" id="channelForm">
+        <h2>Channel identity</h2>
+        <label>Channel name<input name="name"></label>
+        <label>Niche<input name="niche"></label>
+        <label>Language<input name="language"></label>
+        <label>Visual style bible<input name="visual_style"></label>
+        <label>Voice<input name="voice"></label>
+        <label>Palette<input name="palette"></label>
+        <button class="primary" type="button" id="saveChannelBtn">Save channel</button>
+        <span id="channelMsg" class="muted"></span>
+      </div>
+      <div class="panel form">
+        <h2>Appearance</h2>
+        <label>Theme<select id="themeSel">
+          <option value="deep-dark">Deep Dark</option><option value="clean-light">Clean Light</option>
+          <option value="graphite">Graphite</option><option value="midnight">Midnight</option>
+          <option value="soft-neutral">Soft Neutral</option></select></label>
+        <label class="check"><input type="checkbox" id="strictToggle"> STRICT_FREE_MODE — verified-free/local only, paid fallback impossible</label>
+        <label class="check"><input type="checkbox" data-feature="DEV_TOKEN_FILE"> Allow dev token file fallback (0600, local only) if Keychain unavailable</label>
+      </div>
+      <div class="panel form">
+        <h2>YouTube connection (optional)</h2>
+        <p class="muted small">Create a Desktop OAuth client in Google Cloud (enable YouTube Data API v3 + Analytics), paste it here. Secret goes to your macOS Keychain — never the repo. Until connected, publishing exports locally via the simulator.</p>
+        <label>Google Client ID<input id="ytClientId" placeholder="xxxx.apps.googleusercontent.com"></label>
+        <label>Google Client Secret<input id="ytClientSecret" type="password" placeholder="••••••••"></label>
+        <div><button class="primary" id="ytAuthBtn" type="button">1 · Get consent URL</button>
+        <a id="ytAuthLink" href="#" target="_blank" rel="noopener"></a></div>
+        <label>2 · Paste redirect code<input id="ytCode" placeholder="code from browser redirect"></label>
+        <button id="ytExchangeBtn" type="button">3 · Finish connecting</button>
+        <span id="ytMsg" class="muted"></span>
+        <div id="ytStatus" class="muted small"></div>
+      </div>
+      <div class="panel form">
+        <h2>OpenRouter brain boost (optional)</h2>
+        <p class="muted small">Free models (e.g. Gemma 4 31B free) are fetched live and used for planning/script/prompt jobs when a key is set via env <code>STUDIO_OPENROUTER_KEY</code>. Local MLX remains the default brain and fallback.</p>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

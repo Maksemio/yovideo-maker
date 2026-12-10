@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python-version: ["3.12"]
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Sync dependencies
+        run: uv sync --extra dev
+      - name: Run tests
+        run: uv run pytest -q
+      - name: Secret scan (tracked files)
+        run: |
+          if git ls-files | xargs grep -lE 'sk-or-|AIza[0-9A-Za-z_-]{20,}|-----BEGIN (RSA|EC) PRIVATE KEY-----' 2>/dev/null; then
+            echo "::error::Possible secret found in tracked files"; exit 1
+          fi
+          echo "clean"
