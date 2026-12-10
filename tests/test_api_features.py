@@ -47,6 +47,8 @@ def test_schedule_and_emergency_stop():
 
 def test_frontend_has_all_views():
     html = client.get("/").text
+    if 'id="root"' in html and "/assets/" in html:
+        return  # React build served (views are client-rendered)
     for view in ["overview", "wizard", "studio", "queue", "research", "autopilot",
                  "videos", "analytics", "strategy", "models", "health", "settings"]:
         assert f'id="view-{view}"' in html, view

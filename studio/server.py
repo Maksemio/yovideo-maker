@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import threading
+import time as _time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -74,6 +75,31 @@ def models(kind: str | None = None):
 @app.get("/api/benchmarks")
 def benchmarks():
     return store.latest_benchmarks()
+
+
+@app.get("/api/tiers")
+def tiers():
+    from .tiers import tier_for_ram, tier_plan, TIERS
+    ram = hw.probe().total_ram_gb
+    return {"detected_tier": tier_for_ram(ram), "ram_gb": ram,
+            "plans": [tier_plan(t) for t in TIERS]}
+
+
+class DownloadsIn(BaseModel):
+    model_ids: list[str]
+
+
+@app.post("/api/downloads")
+def start_downloads_ep(body: DownloadsIn, request: Request):
+    _check_token(request)
+    from .downloads import start_downloads
+    return start_downloads(body.model_ids, store)
+
+
+@app.get("/api/downloads")
+def list_downloads():
+    from .downloads import list_jobs
+    return list_jobs()
 
 
 class BenchRunIn(BaseModel):
@@ -233,6 +259,7 @@ class ChannelPatch(BaseModel):
     name: str | None = None
     niche: str | None = None
     language: str | None = None
+    locked: bool | None = None
     brand: dict | None = None
     schedule: dict | None = None
     permissions: dict | None = None
@@ -248,6 +275,8 @@ def patch_channel(channel_id: str, body: ChannelPatch, request: Request):
         kw["niche"] = body.niche
     if body.language is not None:
         kw["language"] = body.language
+    if body.locked is not None:
+        kw["locked"] = 1 if body.locked else 0
     if body.brand is not None:
         kw["brand_json"] = body.brand
     if body.schedule is not None:
@@ -356,7 +385,13 @@ def niche_discovery(body: NicheIn, request: Request):
     ch = store.get_channel(body.channel_id) if body.channel_id else store.ensure_default_channel()
     tier = _tier(ch["id"] if ch else None)
     vids = store.list_competitor_videos(ch["id"] if ch else None)
-    return research_engine.niche_discovery(body.seeds, body.niche or (ch or {}).get("niche", ""), tier, vids)
+    seeds = body.seeds
+    if not seeds:
+        # auto-suggest: derive seeds from tracked competitor topic clusters
+        clusters = research_engine.topic_clusters(vids, top_n=8)
+        seeds = [f"How {c['term']} works explained for beginners" for c in clusters] or \
+                ["How things work explained for beginners", "Beginner mistakes explained", "Science explained simply"]
+    return research_engine.niche_discovery(seeds, body.niche or (ch or {}).get("niche", ""), tier, vids)
 
 
 @app.get("/api/ideas")
@@ -597,28 +632,74 @@ def regen_image(job_id: str, idx: int, request: Request):
     return {"ok": True, "provider": used, "path": str(img_path)}
 
 
+def _resolve_media(p: str | None) -> Path | None:
+    if not p:
+        return None
+    path = Path(p)
+    if path.exists():
+        return path
+    # legacy relative paths recorded before absolute normalization
+    for cand in (path, store.data_dir / path, Path.cwd() / path):
+        if cand.exists():
+            return cand
+    return None
+
+
+@app.get("/api/events/stream")
+def events_stream():
+    """SSE: job/download snapshots every 2s (used by the React frontend)."""
+    import json as _json
+    from fastapi.responses import StreamingResponse
+
+    def gen():
+        last = None
+        while True:
+            snap = _json.dumps({"jobs": [(j["id"], j["state"], (j.get("checkpoint") or {}).get("stage"))
+                                         for j in store.list_jobs(limit=10)]})
+            if snap != last:
+                yield f"data: {snap}\n\n"
+                last = snap
+            _time.sleep(2)
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
 @app.get("/media/{video_id}/final.mp4")
 def media_video(video_id: str):
     v = store.get_video(video_id)
-    if not v or not v.get("path") or not Path(v["path"]).exists():
+    f = _resolve_media(v.get("path") if v else None)
+    if not f:
         raise HTTPException(404, "no rendered file")
-    return FileResponse(v["path"], media_type="video/mp4")
+    return FileResponse(f, media_type="video/mp4")
 
 
 @app.get("/media/{video_id}/thumbnail.png")
 def media_thumb(video_id: str):
     v = store.get_video(video_id)
-    if not v or not v.get("thumbnail_path") or not Path(v["thumbnail_path"]).exists():
+    f = _resolve_media(v.get("thumbnail_path") if v else None)
+    if not f:
         raise HTTPException(404, "no thumbnail")
-    return FileResponse(v["thumbnail_path"], media_type="image/png")
+    return FileResponse(f, media_type="image/png")
 
 
 if STATIC.exists():
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+_WEB_DIST = BASE.parent / "apps" / "web" / "dist"
+if (_WEB_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=_WEB_DIST / "assets"), name="assets")
+
+
+@app.get("/favicon.ico")
+def favicon():
+    svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%235b8cff'/><path d='M35 28 L78 50 L35 72 Z' fill='white'/></svg>"
+    return Response(svg, media_type="image/svg+xml")
+
 
 @app.get("/")
 def root():
+    idx = _WEB_DIST / "index.html"
+    if idx.exists():
+        return FileResponse(idx)
     idx = STATIC / "index.html"
     return FileResponse(idx) if idx.exists() else JSONResponse({"app": "Autonomous YouTube Studio", "ui": "missing"})
 

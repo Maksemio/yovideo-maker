@@ -172,6 +172,22 @@ class YouTubeProvider:
             ext = r2.json().get("id", "")
         pid = store.add_publish_record(video["id"], self.id, "uploaded", ext,
                                        f"https://youtu.be/{ext}" if ext else "", visibility, {"title": body["snippet"]["title"]})
+        try:
+            import time as _t
+            store.update_video(video["id"], published_at=_t.time())
+        except Exception:
+            pass
+        # custom thumbnail (best-effort; failure doesn't fail the upload)
+        try:
+            thumb = video.get("thumbnail_path")
+            if ext and thumb and Path(thumb).exists():
+                import httpx as _hx
+                with _hx.Client(timeout=60) as c:
+                    c.post(f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={ext}",
+                           headers={"Authorization": f"Bearer {self._access_token()}"},
+                           content=Path(thumb).read_bytes())
+        except Exception:
+            pass
         return {"record_id": pid, "external_id": ext, "status": "uploaded",
                 "url": f"https://youtu.be/{ext}" if ext else ""}
 

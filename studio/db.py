@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -103,17 +104,38 @@ CREATE TABLE IF NOT EXISTS ideas (
 
 
 class Store:
+    """Thread-safe store: every thread gets its OWN SQLite connection
+    (thread-local). A single shared connection corrupted under the web
+    server's threadpool + autopilot + pipeline threads
+    (sqlite3.InterfaceError in production logs). WAL + busy_timeout make
+    concurrent readers/writers safe."""
+
     def __init__(self, data_dir: Path | None = None):
         self.data_dir = (data_dir or default_data_dir()).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "studio.sqlite3"
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        self._local = threading.local()
+        conn = self._new_conn()
+        conn.executescript(SCHEMA)
+        conn.commit()
+        self._local.conn = conn
         self._ensure_columns()
+
+    def _new_conn(self) -> sqlite3.Connection:
+        c = sqlite3.connect(self.db_path, timeout=30.0)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA busy_timeout=30000")
+        return c
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = self._new_conn()
+            self._local.conn = c
+        return c
 
     def _ensure_columns(self):
         """Additive migrations for existing DBs (fresh DBs already have SCHEMA)."""
@@ -123,6 +145,9 @@ class Store:
                           ("permissions_json", "TEXT DEFAULT '{}'")]:
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE channels ADD COLUMN {name} {ddl}")
+        vcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(videos)")}
+        if "published_at" not in vcols:
+            self.conn.execute("ALTER TABLE videos ADD COLUMN published_at REAL")
         self.conn.commit()
 
     # -- settings ---------------------------------------------------------

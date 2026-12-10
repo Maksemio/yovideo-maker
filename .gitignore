@@ -10,7 +10,10 @@ models/
 dist/
 apps/desktop/src-tauri/target/
 node_modules/
+apps/web/node_modules/
+apps/web/dist/
 *.egg-info/
 .dev-tokens.json
 *.log
 studio.log
+*.tsbuildinfo

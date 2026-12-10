@@ -23,8 +23,10 @@ def _rss_gb() -> float:
 
 
 def bench_llm() -> dict:
+    import os
     from .providers import MLXLLMProvider
-    p = MLXLLMProvider()
+    repo = os.environ.get("STUDIO_LLM_MODEL_ID", "mlx-community/Qwen3-8B-4bit")
+    p = MLXLLMProvider(model_id=repo)
     t0 = time.time()
     p._load()  # warm load (excluded from generation timing below)
     load_sec = round(time.time() - t0, 1)
@@ -33,7 +35,7 @@ def bench_llm() -> dict:
     gen_sec = round(time.time() - t0, 1)
     words = len(text.split())
     clean = text.replace("<think>", "").split("</think>")[-1].strip()
-    return {"model_id": "mlx-qwen3-8b-4bit", "kind": "llm", "ok": bool(text.strip()),
+    return {"model_id": "mlx-qwen3-4b-4bit" if "4B" in repo else "mlx-qwen3-8b-4bit", "kind": "llm", "ok": bool(text.strip()),
             "metrics": {"load_sec_cache_warm": load_sec, "gen128_sec": gen_sec,
                         "words_out": words, "word": clean[:200], "rss_gb": _rss_gb()}}
 

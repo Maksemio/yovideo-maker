@@ -37,21 +37,102 @@ def probe_video(path: Path) -> dict:
     return info
 
 
-def qc_video(path: Path, expected_scenes: int) -> dict:
+def _ffmpeg_filter_stats(path: Path) -> dict:
+    """One decode pass collecting blackdetect + volumedetect + loudness stats.
+    Returns measured values; missing ffmpeg -> empty (checks degrade to probe-only)."""
+    ffmpeg = shutil.which("ffmpeg")
+    out = {}
+    if not ffmpeg or not path.exists():
+        return out
+    try:
+        r = subprocess.run(
+            [ffmpeg, "-v", "info", "-i", str(path),
+             "-vf", "blackdetect=d=0.5:pix_th=0.10", "-af",
+             "volumedetect,loudnorm=print_format=json", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=1200)
+        err = r.stderr or ""
+        # black intervals
+        import re as _re
+        blacks = _re.findall(r"black_start:([\d.]+).*?black_end:([\d.]+).*?black_duration:([\d.]+)", err, _re.S)
+        out["black_total_sec"] = round(sum(float(d) for _, _, d in blacks), 2)
+        m = _re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", err)
+        out["max_volume_db"] = m.group(1) if m else None
+        m2 = _re.search(r'"input_i"\s*:\s*"(-?[\d.]+)"', err)
+        out["loudness_i"] = float(m2.group(1)) if m2 else None
+        out["decode_ok"] = r.returncode == 0
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
+def _avg_hash(image_path: Path) -> str | None:
+    try:
+        from PIL import Image
+        with Image.open(image_path) as im:
+            small = im.convert("L").resize((8, 8))
+            px = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
+            avg = sum(px) / len(px)
+            return "".join("1" if p > avg else "0" for p in px)
+    except Exception:
+        return None
+
+
+def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
+             images: list[str] | None = None, tts_used: str = "", target_width: int = 1280) -> dict:
+    """QC v2 — gating checks. A silent, black, caption-truncated, or
+    loudness-wrong video FAILS (previously 5 shallow checks passed all)."""
     checks = []
     info = probe_video(path)
+    dur = info.get("duration_sec") or 0
+    stats = _ffmpeg_filter_stats(path) if info["exists"] else {}
     checks.append({"name": "file_exists", "pass": info["exists"] and info["size_bytes"] > 10_000,
                    "detail": f"{info['size_bytes']} bytes"})
+    checks.append({"name": "decode_ok", "pass": bool(stats.get("decode_ok", info["exists"])),
+                   "detail": str(stats.get("decode_ok"))})
     checks.append({"name": "has_audio", "pass": bool(info.get("has_audio")), "detail": str(info.get("has_audio"))})
-    checks.append({"name": "duration_positive", "pass": (info.get("duration_sec") or 0) > 0,
-                   "detail": f"{info.get('duration_sec')}s"})
-    checks.append({"name": "resolution_720p+", "pass": (info.get("width") or 0) >= 1280,
-                   "detail": f"{info.get('width')}x{info.get('height')}"})
+    checks.append({"name": "duration_positive", "pass": dur > 0, "detail": f"{dur}s"})
+    checks.append({"name": "resolution_ok", "pass": (info.get("width") or 0) >= int(target_width * 0.9),
+                   "detail": f"{info.get('width')}x{info.get('height')} (target {target_width}w)"})
     checks.append({"name": "scenes_present", "pass": expected_scenes > 0, "detail": f"{expected_scenes} scenes"})
+    # not mostly black
+    black = stats.get("black_total_sec")
+    checks.append({"name": "not_mostly_black",
+                   "pass": (black is None and dur == 0) or (black is not None and dur > 0 and black / dur < 0.3),
+                   "detail": f"black {black}s / {round(dur,1)}s"})
+    # not silent (digital silence / mock-silent)
+    mv = stats.get("max_volume_db")
+    silent = mv in ("-inf", None) and stats.get("decode_ok")
+    checks.append({"name": "audio_not_silent", "pass": not silent and mv != "-inf",
+                   "detail": f"max_volume {mv} dB"})
+    # loudness near -14 LUFS (lenient window; loudnorm usually lands ±1)
+    li = stats.get("loudness_i")
+    checks.append({"name": "loudness_ok", "pass": li is None or (-17 <= li <= -11),
+                   "detail": f"integrated {li} LUFS (target -14)"})
+    # captions cover every narration word (no truncation bug)
+    if scenes:
+        missing = 0
+        for sc in scenes:
+            chunks = render_mod.caption_chunks(sc)
+            shown = " ".join(c["text"] for c in chunks).split()
+            need = sc.get("subtitle", "").split()
+            if len(shown) < len(need):
+                missing += len(need) - len(shown)
+        checks.append({"name": "captions_complete", "pass": missing == 0,
+                       "detail": f"missing words: {missing}"})
+    # duplicate images (average-hash collisions)
+    if images:
+        hashes = [h for h in (_avg_hash(Path(p)) for p in images) if h]
+        dupes = len(hashes) - len(set(hashes))
+        checks.append({"name": "images_not_duplicated", "pass": dupes <= max(1, len(hashes) // 5),
+                       "detail": f"{dupes} duplicate stills"})
+    # mock narration never publishable
+    checks.append({"name": "real_narration", "pass": "mock" not in (tts_used or "").lower(),
+                   "detail": tts_used or "unknown"})
     passed = sum(1 for c in checks if c["pass"])
     return {"checks": checks, "passed": passed, "total": len(checks),
             "score": round(100 * passed / len(checks), 1),
-            "verdict": "pass" if passed == len(checks) else "fail", "probe": info}
+            "verdict": "pass" if passed == len(checks) else "fail",
+            "probe": info, "stats": stats}
 
 
 # ------------------------------------------------------- fact-check -------
@@ -129,14 +210,26 @@ class ProductionPipeline:
         return cp
 
     def run(self, job_id: str) -> dict:
+        import time as _time
+        _t_start = _time.time()
+        stage_timings: dict[str, float] = {}
         job = self.store.get_job(job_id)
         if not job:
             raise ValueError(f"job {job_id} not found")
+        self.store.update_job(job_id, attempts=(job.get("attempts") or 0) + 1)
+        job = self.store.get_job(job_id)
         payload = job["payload"]
         channel = self.store.get_channel(job["channel_id"]) or {}
         niche = payload.get("niche") or channel.get("niche") or "general knowledge"
         topic = payload["topic"]
         target_minutes = float(payload.get("target_minutes", 1.0))
+        # output resolution: payload > channel brand > 720p default
+        _brand = channel.get("brand_json") if isinstance(channel.get("brand_json"), dict) else {}
+        _res = str(payload.get("resolution") or (_brand or {}).get("output_resolution") or "1280x720")
+        try:
+            target_w, target_h = (int(x) for x in _res.lower().split("x"))
+        except Exception:
+            target_w, target_h = 1280, 720
         cp = dict(job.get("checkpoint") or {})
 
         video_id = cp.get("video_id")
@@ -159,6 +252,16 @@ class ProductionPipeline:
                                                 "Resubmit with force=true or a sharper angle.")
                     self.store.update_video(video_id, status="paused_weak_idea", metadata={"idea": idea})
                     return {"status": "paused_weak_idea", "video_id": video_id, "idea": idea}
+                # niche lock (enforced in code, not just UI text): a locked channel
+                # rejects off-niche topics regardless of phrasing tricks.
+                _locked = bool(channel.get("locked"))
+                _relevance = (idea.get("breakdown") or {}).get("channel_relevance", 0)
+                if _locked and _relevance < 18 and not payload.get("force"):
+                    self.store.update_job(job_id, state="paused",
+                                          error=f"Niche lock: relevance {_relevance} < 18 for locked channel.")
+                    self.store.update_video(video_id, status="paused_niche_lock", metadata={"idea": idea})
+                    return {"status": "paused_niche_lock", "video_id": video_id, "idea": idea}
+                stage_timings["research"] = round(_time.time() - _t_start, 1)
 
             # 2 script ---------------------------------------------------
             if "script" not in cp:
@@ -212,39 +315,67 @@ class ProductionPipeline:
                 cp = self._ckpt(job, stage="storyboard", storyboard=storyboard)
                 job = self.store.get_job(job_id)
 
-            # 4 images ---------------------------------------------------
+            # 4 images: batch prompt-engineering (one brain call), small-gen +
+            # upscale ladder, per-scene checkpointing.
             img_provider = prov.get_image_provider(store=self.store)
             scene_assets = cp.get("scene_assets") or []
             done_idx = {a["index"] for a in scene_assets}
+            _ch = self.store.get_channel(job["channel_id"]) or {}
+            _brand = _ch.get("brand_json") if isinstance(_ch.get("brand_json"), dict) else {}
+            _style_bible = (_brand or {}).get("visual_style", "") if isinstance(_brand, dict) else ""
+            enhanced = cp.get("enhanced_prompts")
+            if enhanced is None:
+                try:
+                    _llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
+                    _briefs = [sc["image_prompt"] for sc in cp["storyboard"]]
+                    _enh = prov.enhance_image_prompts(_briefs, _style_bible, _llm)
+                    enhanced = {str(k): v for k, v in _enh.items()}
+                except Exception:
+                    enhanced = {}
+                cp = self._ckpt(job, stage="images", enhanced_prompts=enhanced)
+                job = self.store.get_job(job_id)
+            # generation ladder: generate below target, upscale to target
+            if target_h <= 720:
+                gen_w, gen_h = 1024, 576
+            elif target_h <= 1080:
+                gen_w, gen_h = 1024, 576
+            elif target_h <= 1440:
+                gen_w, gen_h = 1280, 720
+            else:
+                gen_w, gen_h = 1280, 720
+            upscaler = prov.get_upscaler()
             for sc in cp["storyboard"]:
                 if sc["index"] in done_idx:
                     continue
+                raw_path = vdir / f"scene_{sc['index']:04d}_raw.png"
                 img_path = vdir / f"scene_{sc['index']:04d}.png"
                 prov_used = getattr(img_provider, "id", "procedural-pillow")
-                style_suffix = (", cinematic digital illustration, warm consistent palette, "
-                                "soft depth of field, no text, no watermark")
-                prompt = sc["image_prompt"] if prov_used == "procedural-pillow" else sc["image_prompt"] + style_suffix
-                # WS2 prompt-engineer: expand briefs with the live brain when one exists
-                if prov_used != "procedural-pillow":
-                    try:
-                        _ch = self.store.get_channel(job["channel_id"]) or {}
-                        _brand = _ch.get("brand_json") or {}
-                        _style = (_brand.get("visual_style") if isinstance(_brand, dict) else "") or ""
-                        _llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
-                        prompt, _how = prov.enhance_image_prompt(sc["image_prompt"], _style, _llm)
-                    except Exception:
-                        pass
+                prompt = enhanced.get(str(sc["index"])) or sc["image_prompt"]
+                gen_info = {"gen": f"{gen_w}x{gen_h}", "target": f"{target_w}x{target_h}"}
                 try:
-                    img_provider.generate(prompt, img_path)
+                    try:
+                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h)
+                    except TypeError:
+                        img_provider.generate(prompt, raw_path)
                 except Exception:
                     # guaranteed fallback: never fail a whole video on one provider
-                    prov.ProceduralImageProvider().generate(sc["image_prompt"], img_path)
+                    prov.ProceduralImageProvider().generate(sc["image_prompt"], raw_path)
                     prov_used = "procedural-pillow (fallback)"
+                # upscale small-gen to target (always available Lanczos fallback)
+                try:
+                    if prov_used.startswith("procedural"):
+                        prov.ProceduralImageProvider().generate(prompt, img_path, width=target_w, height=target_h)
+                    else:
+                        upscaler.upscale(raw_path, target_w, target_h, img_path)
+                        gen_info["upscaler"] = getattr(upscaler, "id", "?")
+                except Exception:
+                    img_path = raw_path
                 self.store.add_asset(video_id, "image", str(img_path), sc["index"],
-                                     {"provider": prov_used, "prompt": prompt})
+                                     {"provider": prov_used, "prompt": prompt, **gen_info})
                 scene_assets.append({"index": sc["index"], "image": str(img_path), "provider": prov_used})
                 cp = self._ckpt(job, stage="images", scene_assets=scene_assets)
                 job = self.store.get_job(job_id)
+            stage_timings["images"] = round(_time.time() - _t_start, 1)
 
             # 5 tts ------------------------------------------------------
             tts_provider = prov.get_tts_provider(store=self.store)
@@ -307,9 +438,14 @@ class ProductionPipeline:
                                 heard_words.append((float(w.get("start", 0)), str(w.get("word", ""))))
                         heard_per_scene = assign_heard(bounds, heard_words, full.get("text", ""))
                         for sc, heard in zip(cp["storyboard"], heard_per_scene):
+                            s0 = bounds[sc["index"]][0] if sc["index"] < len(bounds) else 0.0
+                            wt = [{"word": w.strip(), "start": round(st - s0, 3),
+                                   "end": round(st - s0 + 0.25, 3)}
+                                  for st, w in heard_words if bounds[sc["index"]][0] - 0.5 <= st < bounds[sc["index"]][1]] \
+                                if sc["index"] < len(bounds) else []
                             report["scenes"].append({
                                 "index": sc["index"], "overlap": _word_overlap(sc["narration"], heard),
-                                "heard": heard[:200]})
+                                "heard": heard[:200], "word_timings": wt})
                     except Exception as e:
                         report["mode"] = f"mlx-whisper failed ({e}); script-aligned fallback"
                         report["scenes"] = []
@@ -320,6 +456,10 @@ class ProductionPipeline:
             render_scenes, cursor, chapters = [], 0.0, []
             seen_sections = set()
             img_by_idx = {a["index"]: a for a in scene_assets}
+            wt_by_idx = {}
+            for _rs in (cp.get("stt_verify") or {}).get("scenes", []):
+                if _rs.get("word_timings"):
+                    wt_by_idx[_rs["index"]] = _rs["word_timings"]
             for sc in cp["storyboard"]:
                 dur = float(duration_by_idx.get(sc["index"], prov.estimate_duration_sec(sc["narration"])))
                 if sc.get("section") not in seen_sections:
@@ -330,6 +470,7 @@ class ProductionPipeline:
                     "audio": tts_assets[sc["index"]]["audio"],
                     "duration": dur, "motion": sc.get("motion", "slow_zoom_in"),
                     "subtitle": sc["narration"], "start": cursor,
+                    "word_timings": wt_by_idx.get(sc["index"]),
                 })
                 cursor += dur
 
@@ -338,21 +479,43 @@ class ProductionPipeline:
                 if not shutil.which("ffmpeg"):
                     raise RuntimeError("ffmpeg not found on PATH (brew install ffmpeg). Assets are checkpointed.")
                 out = vdir / "final.mp4"
-                render_mod.render_video(render_scenes, vdir / "render_work", out)
+                render_mod.render_video(render_scenes, vdir / "render_work", out,
+                                        width=target_w, height=target_h, chapters=chapters,
+                                        music=True, seed_text=topic)
                 cp = self._ckpt(job, stage="render", rendered_path=str(out),
-                                duration_sec=round(cursor, 1), chapters=chapters)
+                                duration_sec=round(cursor, 1), chapters=chapters,
+                                encoder=render_mod.detect_encoder(shutil.which("ffmpeg") or "ffmpeg"))
                 job = self.store.get_job(job_id)
-                self.store.add_asset(video_id, "video", str(out), None, {"provider": "ffmpeg-compositor"})
+                self.store.add_asset(video_id, "video", str(out), None,
+                                     {"provider": "ffmpeg-compositor-v2", "encoder": cp.get("encoder"),
+                                      "resolution": f"{target_w}x{target_h}"})
 
-            # 7 qc -------------------------------------------------------
-            qc = qc_video(Path(cp["rendered_path"]), expected_scenes=len(render_scenes))
+            # 7 qc v2 -----------------------------------------------------
+            qc = qc_video(Path(cp["rendered_path"]), expected_scenes=len(render_scenes),
+                          scenes=render_scenes,
+                          images=[a["image"] for a in scene_assets],
+                          tts_used=tts_used, target_width=target_w)
+            _fc = cp["script"].get("factcheck") or {}
+            _fact_ok = not _fc.get("flags")
+            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and "mock" not in tts_used.lower())
             cp = self._ckpt(job, stage="qc", qc=qc)
             job = self.store.get_job(job_id)
+            stage_timings["render_qc"] = round(_time.time() - _t_start, 1)
 
-            # 8 thumbnail + metadata -------------------------------------
+            # 8 thumbnail studio + metadata -------------------------------
             title = cp["script"]["topic"]
-            thumb = render_mod.make_thumbnail(title, vdir / "thumbnail.png")
-            self.store.add_asset(video_id, "thumbnail", str(thumb), None, {"provider": "procedural-pillow"})
+            stills = [Path(a["image"]) for a in scene_assets]
+            from . import render as _rm
+            thumbs = _rm.make_thumbnail_variants(title, stills, vdir / "thumbnails", target_w, target_h) \
+                if hasattr(_rm, "make_thumbnail_variants") else []
+            thumb = thumbs[0] if thumbs else render_mod.make_thumbnail(title, vdir / "thumbnail.png", target_w, target_h)
+            final_thumb = vdir / "thumbnail.png"
+            if thumbs:
+                import shutil as _sh2
+                _sh2.copyfile(thumbs[0], final_thumb)
+                thumb = final_thumb
+            for th in thumbs:
+                self.store.add_asset(video_id, "thumbnail", str(th), None, {"provider": "thumbnail-studio"})
             metadata = {
                 "title_options": [f"{title}: What Most People Get Wrong",
                                   f"Understanding {title} — The Core Pattern",
@@ -368,13 +531,17 @@ class ProductionPipeline:
                 "factcheck": cp["script"].get("factcheck"),
                 "stt_verify": cp.get("stt_verify"),
                 "providers": {"image": getattr(img_provider, "id", "?"), "tts": tts_used,
-                              "llm": cp["script"].get("provider", "?"), "render": "ffmpeg"},
-                "publish_ready": qc["verdict"] == "pass",
-                "note": "Upload is manual/private by default in this build. YouTube OAuth publishing is Phase 7.",
+                              "llm": cp["script"].get("provider", "?"), "render": "ffmpeg-v2",
+                              "encoder": cp.get("encoder")},
+                "resolution": f"{target_w}x{target_h}",
+                "stage_timings_sec": stage_timings,
+                "publish_ready": metadata_publish_ready,
+                "thumbnails": [str(t) for t in thumbs],
+                "note": "publish_ready requires QC v2 pass + no unresolved fact flags + real narration.",
             }
             self.store.update_video(
                 video_id,
-                status="rendered_qc_pass" if qc["verdict"] == "pass" else "qc_failed",
+                status="rendered_qc_pass" if metadata_publish_ready else "rendered_blocked",
                 title=metadata["title_options"][0], duration_sec=cp.get("duration_sec"),
                 path=cp["rendered_path"], thumbnail_path=str(thumb),
                 quality_score=qc["score"], metadata=metadata)

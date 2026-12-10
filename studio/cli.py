@@ -16,6 +16,9 @@ def main(argv=None):
     sub.add_parser("models", help="list the model registry")
     bench = sub.add_parser("benchmark", help="measure installed models on this Mac (isolated subprocesses)")
     bench.add_argument("--kind", choices=["llm", "image", "tts", "whisper"], default=None)
+    sub.add_parser("tiers", help="show the hardware tier matrix + this Mac's plan")
+    dl = sub.add_parser("download-model", help="download + benchmark one model (resumable)")
+    dl.add_argument("model_id")
 
     prod = sub.add_parser("produce", help="produce a video end-to-end (local providers)")
     prod.add_argument("--topic", required=True)
@@ -38,6 +41,34 @@ def main(argv=None):
     if args.cmd == "benchmark":
         from .benchmark import main as bench_main
         bench_main([args.kind] if args.kind else [])
+        return
+    if args.cmd == "tiers":
+        from .hardware import probe as _probe
+        from .tiers import tier_for_ram, tier_plan, TIERS
+        ram = _probe().total_ram_gb
+        print(f"this Mac: {ram} GB -> tier '{tier_for_ram(ram)}'")
+        for t in TIERS:
+            p = tier_plan(t)
+            print(f"{p['label']}: {p['total_gb']} GB models — " + ", ".join(m["id"] for m in p["models"]))
+        return
+    if args.cmd == "download-model":
+        from .db import Store as _Store
+        from .downloads import start_downloads, get_job
+        import time as _time
+        store = _Store()
+        jobs = start_downloads([args.model_id], store)
+        if not jobs:
+            print(f"unknown model id: {args.model_id} (see: studio tiers)")
+            return
+        jid = jobs[0]["id"]
+        print(f"downloading {args.model_id} (job {jid})…")
+        while True:
+            j = get_job(jid)
+            print(f"  {j['status']} {j['downloaded_gb']}/{j['size_gb']} GB", flush=True)
+            if j["status"] in ("done", "failed"):
+                print("result:", j)
+                break
+            _time.sleep(15)
         return
     if args.cmd == "produce":
         from .db import Store

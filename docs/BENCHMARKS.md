@@ -29,3 +29,18 @@ Stored in the `model_benchmarks` table; provider auto-selection reads them
   Kokoro voice, Whisper overlaps [1.0, 0.95, 1.0, 1.0, 1.0, 1.0, 1.0], fact-check clean, QC 100.
 - *“Why the sky is blue explained for beginners”* (1 min): MLX + Dreamlike images + Kokoro
   + Whisper [1.0 ×4], QC 100. Sample image: `data/benchmarks/image_smoke.png`.
+
+## Optimization stack v2 (measured)
+
+- **Encoder A/B** (10 s 720p zoompan clip, M2 Pro): libx264 veryfast CRF18 **0.58 s / 577 KB** vs
+  h264_videotoolbox **1.01 s / 1843 KB** (8 Mbps). Filter-bound, not encoder-bound → default is
+  libx264; VideoToolbox opt-in via `STUDIO_ENCODER=videotoolbox`.
+- **Timed production** (*“How vaccines work…”*, 5-min target, 18 scenes, actual narration 118.6 s):
+  **16m32s wall** total — images stage 888 s (≈49 s/scene Dreamlike), render+QC to 990 s.
+  QC v2: 12/12 checks pass (decode, black, silence, loudness, caption completeness,
+  no duplicates, real narration). Whisper overlaps 0.92–1.0. Simulator publish recorded.
+  Projection: a true 20-min narration (~55 scenes) ≈ 45 min images + ~15 min rest ≈ **~75 min**,
+  far inside the 6-hour budget — before FLUX (4-step) replaces Dreamlike.
+- **Prompt batching**: one LLM call prompts all scenes (was: 1 call + model reload per scene).
+- **Render**: video-only segments (single AAC encode), parallel workers, segment resume,
+  word-timed caption overlays, size-aware motion filter (no wasteful 2× pre-scale).

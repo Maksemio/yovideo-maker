@@ -30,6 +30,16 @@
       snapshots), emergency stop, niche lock in spec + idea gates, catch-up.
 - [x] **Stage 6 learning + GitHub-ready** — snapshots/baselines/experiments,
       user guide, CI, security/contributing docs, start/stop scripts.
+- [x] **Craft v2** — word-timed captions, transitions, music bed + ducking,
+      thumbnail variants, QC v2 gating (black/silence/loudness/captions/dupes).
+- [x] **Optimization stack** — LLM singleton + batched prompts, VideoToolbox
+      A/B (libx264 measured faster → default), video-only parallel resumable
+      segments, small-gen→upscale ladder, source-aware motion filter.
+- [x] **Intelligence closure** — competitor velocity/breakout math, published_at
+      snapshots, niche-lock enforcement, fact-check publishing gate,
+      autopilot retry semantics.
+- [x] **React frontend rebuild** — apps/web (Vite+React+TS, Lucide, SSE),
+      all workspaces, wizard with tier downloads, resolution selector.
 - [ ] FLUX.2-klein-4B benchmark completion (background track; auto-promotes)
 - [ ] Tauri desktop packaging (optional, unsigned; web app is the product form)
 - [ ] Live YouTube upload verification (needs user's Google credentials)

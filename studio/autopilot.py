@@ -44,7 +44,9 @@ class Autopilot:
         for v in self.store.list_videos(limit=500):
             if v.get("channel_id") not in (None, channel_id):
                 continue
-            born = v.get("created_at") or now
+            # checkpoints are timed from PUBLISH time when known (not creation);
+            # unpublished local videos use creation time as their local clock.
+            born = v.get("published_at") or v.get("created_at") or now
             for name, hrs in checkpoints:
                 if now - born >= hrs * 3600 and (v["id"], name) not in existing:
                     self.store.add_snapshot(v["id"], name,
@@ -68,7 +70,14 @@ class Autopilot:
                 "topic": idea["topic"], "niche": "", "target_minutes": 10.0,
                 "force": False, "autopilot": True}, idempotency_key=f"autopilot-{idea['id']}")
             self.store.update_idea_status(idea["id"], "producing")
-            result = pipeline_run(job["id"])
+            try:
+                result = pipeline_run(job["id"])
+            except Exception as e:
+                # retry next cycle (schedule was already claimed, so no hot loop);
+                # idea returns to queued instead of stranding in "producing".
+                self.store.update_idea_status(idea["id"], "queued")
+                return {"cycle": "production", "idea_id": idea["id"], "job_id": job["id"],
+                        "result_status": "error", "error": str(e)[:300]}
             self.store.update_idea_status(idea["id"], "produced" if result.get("status") == "done" else "failed")
             pub = None
             if result.get("status") == "done" and result.get("video_id"):

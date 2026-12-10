@@ -22,10 +22,12 @@ def test_end_to_end_short_video(tmp_path, monkeypatch):
     assert result["status"] == "done", result
     out = Path(result["path"])
     assert out.exists() and out.stat().st_size > 10_000
-    assert result["qc"]["verdict"] == "pass"
+    # Mock narration is a timing track: QC v2 must NOT mark it publish-ready.
+    assert result["qc"]["verdict"] == "fail"
+    assert any(c["name"] == "real_narration" and not c["pass"] for c in result["qc"]["checks"])
     video = store.get_video(result["video_id"])
-    assert video["status"] == "rendered_qc_pass"
-    assert video["metadata"]["publish_ready"] is True
+    assert video["status"] == "rendered_blocked"
+    assert video["metadata"]["publish_ready"] is False
     assert store.get_job(job["id"])["state"] == "done"
     assets = store.list_assets(result["video_id"])
     kinds = {a["kind"] for a in assets}

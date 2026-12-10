@@ -163,6 +163,45 @@ def topic_clusters(videos: list[dict], top_n: int = 8) -> list[dict]:
     return [{"term": w, "videos": n} for w, n in counts.most_common(top_n)]
 
 
+def competitor_velocity(videos: list[dict]) -> dict:
+    """Views/day + breakout detection from imported metrics (raw.views +
+    published_at). Breakout = a video at >3x its own channel's median
+    views/day. Honest empty result when no metrics exist (RSS-only)."""
+    from datetime import datetime, timezone
+    def vpd(v):
+        views = (v.get("raw") or {}).get("views")
+        pub = v.get("published_at") or ""
+        if views is None or not pub:
+            return None
+        try:
+            dt = datetime.fromisoformat(pub.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age_days = max(0.05, (datetime.now(timezone.utc) - dt).total_seconds() / 86400)
+            return float(views) / age_days
+        except Exception:
+            return None
+    by_comp: dict[str, list[dict]] = {}
+    for v in videos:
+        by_comp.setdefault(v.get("competitor_id", "?"), []).append(v)
+    breakouts, medians = [], {}
+    for cid, vs in by_comp.items():
+        vals = sorted(x for x in (vpd(v) for v in vs) if x is not None)
+        if not vals:
+            continue
+        med = vals[len(vals) // 2]
+        medians[cid] = round(med, 1)
+        for v in vs:
+            x = vpd(v)
+            if x is not None and med > 0 and x > 3 * med:
+                breakouts.append({"title": v.get("title", ""), "url": v.get("url", ""),
+                                  "views_per_day": round(x, 1), "channel_median_vpd": round(med, 1),
+                                  "multiple": round(x / med, 1)})
+    return {"breakouts": sorted(breakouts, key=lambda b: -b["multiple"])[:10],
+            "channel_median_vpd": medians,
+            "has_metrics": bool(medians)}
+
+
 def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: list[dict],
                          own_videos: list[dict] | None = None, target_minutes: float = 10.0) -> dict:
     """Tier-labelled research report (blueprint §6.4)."""
@@ -172,10 +211,13 @@ def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: l
                if tw & _words(v.get("title", "")) and len(tw & _words(v.get("title", ""))) >= 1]
     saturation = len(related)
     clusters = topic_clusters(competitor_videos)
-    saturation_adj = -min(15, saturation * 1.5) if tier != "tier0-heuristic" else 0
-    score = round(base["score"] + saturation_adj + (3 if saturation else 0), 1)
+    saturation_adj = -min(15, saturation * 1.5) if tier != "heuristic" else 0
+    vel = competitor_velocity(competitor_videos)
+    breakout_adj = 6 if any(b["title"] and (tw & _words(b["title"])) for b in vel["breakouts"]) else 0
+    total_adj = saturation_adj + breakout_adj
+    score = round(base["score"] + total_adj + (3 if saturation else 0), 1)
     unknowns = ["competitor view counts/velocity (needs API tier or repeated RSS observations)"]
-    if tier == "tier0-heuristic":
+    if tier == "heuristic":
         unknowns.append("competitor activity (no feed/import data yet)")
     return {
         "topic": topic, "niche": niche, "tier": tier,
@@ -188,6 +230,8 @@ def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: l
             "related_examples": [{"title": v.get("title", ""), "url": v.get("url", ""),
                                   "published_at": v.get("published_at", "")} for v in related[:5]],
             "topic_clusters": clusters,
+            "breakouts": vel["breakouts"],
+            "channel_median_views_per_day": vel["channel_median_vpd"],
             "own_channel_videos": len(own_videos or []),
         },
         "original_angle_hint": f"Address '{topic}' through the strongest recurring cluster "
@@ -218,9 +262,14 @@ def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:
     for v in videos:
         snaps = by_video.get(v["id"], [])
         views = [s["metrics"].get("views") for s in snaps if s["metrics"].get("views") is not None]
+        ctrs = [s["metrics"]["ctr_percent"] for s in snaps if s["metrics"].get("ctr_percent") is not None]
+        durs = [s["metrics"]["avg_view_duration_sec"] for s in snaps
+                if s["metrics"].get("avg_view_duration_sec") is not None]
         rows.append({"video_id": v["id"], "title": v.get("title") or v.get("topic"),
                      "status": v.get("status"), "quality_score": v.get("quality_score"),
-                     "snapshots": len(snaps), "latest_views": views[-1] if views else None})
+                     "snapshots": len(snaps), "latest_views": views[-1] if views else None,
+                     "latest_ctr_percent": ctrs[-1] if ctrs else None,
+                     "latest_avg_view_duration_sec": durs[-1] if durs else None})
     with_views = [r for r in rows if r["latest_views"] is not None]
     insights = []
     if with_views:
@@ -232,6 +281,11 @@ def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:
                 insights.append(f"'{r['title']}' outperformed the channel median views 2x+ — study its topic/title/opening before replicating the pattern.")
             elif ratio <= 0.4 and med > 0:
                 insights.append(f"'{r['title']}' lagged the median — check idea score, hook and packaging before blaming the niche.")
+    for r in with_views:
+        if r.get("latest_ctr_percent") is not None and r["latest_ctr_percent"] < 2.0:
+            insights.append(f"'{r['title']}' CTR is low ({r['latest_ctr_percent']}%) — test new thumbnail/title packaging next experiment.")
+        if r.get("latest_avg_view_duration_sec") is not None and r.get("latest_views"):
+            insights.append(f"'{r['title']}' holds viewers {round(r['latest_avg_view_duration_sec'])}s avg — compare hook/opening against your median before replicating.")
     if not insights:
         insights.append("Not enough imported/API views data yet — import a YouTube Studio CSV in Analytics or connect the API; the study engine needs observations, not guesses.")
     return {"videos": rows, "insights": insights,

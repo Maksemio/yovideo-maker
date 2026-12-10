@@ -8,6 +8,23 @@ const api = async (p, opts) => {
 const post = (p, body) => api(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let currentFeatures = {};
+function selectedChannelId() { return localStorage.getItem('studio-channel') || null; }
+async function loadChannelSelector() {
+  const chans = await api('/api/channels').catch(() => []);
+  const sel = $('#channelSel');
+  if (!sel) return;
+  sel.innerHTML = chans.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('') || '<option value="">No channel yet</option>';
+  const cur = selectedChannelId();
+  if (cur && chans.some(c => c.id === cur)) sel.value = cur;
+  else if (chans[0]) { sel.value = chans[0].id; localStorage.setItem('studio-channel', chans[0].id); }
+}
+$('#channelSel')?.addEventListener('change', e => { localStorage.setItem('studio-channel', e.target.value); refresh(); });
+$('#addChannelBtn')?.addEventListener('click', async () => {
+  const ch = await post('/api/channels', { name: $('#newChName').value || 'New channel', niche: $('#newChNiche').value || '', language: 'en' });
+  localStorage.setItem('studio-channel', ch.id);
+  $('#channelMsg').textContent = 'Channel added and selected.';
+  refresh();
+});
 
 // ---------- navigation ----------
 window.go = view => {
@@ -122,6 +139,27 @@ async function loadVideos() {
 }
 window.publishVideo = async id => { const r = await post(`/api/publish/${id}`); alert('Publish: ' + JSON.stringify(r)); refresh(); };
 
+// ---------- wizard tier downloads ----------
+async function loadTierPlan() {
+  try {
+    const t = await api('/api/tiers');
+    const det = t.plans.find(p => p.tier === t.detected_tier);
+    $('#tierPlan').innerHTML = `<p><strong>Detected: ${esc(det.label)}</strong> · ${t.ram_gb} GB RAM · recommended set ≈ ${det.total_gb} GB</p>` +
+      t.plans.map(p => `<div class="job"><strong>${esc(p.label)}</strong> <span class="muted small">${p.total_gb} GB total</span><br>` +
+        p.models.map(m => `<label class="check" style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="dl-check" value="${esc(m.id)}" ${p.tier === t.detected_tier ? 'checked' : ''}> ${esc(m.id)} <span class="muted small">(~${m.size_gb} GB)</span></label>`).join('') +
+        (p.tier === t.detected_tier ? '' : ' <span class="muted small">(other tiers — unchecked)</span>') + `</div>`).join('');
+    const jobs = await api('/api/downloads').catch(() => []);
+    $('#dlJobs').innerHTML = jobs.map(j => `<div class="muted small">▸ ${esc(j.model_id)}: ${esc(j.status)} ${j.downloaded_gb}/${j.size_gb} GB</div>`).join('');
+  } catch (e) { const el = $('#tierPlan'); if (el) el.innerHTML = '<p class="muted">Tier detection unavailable: ' + esc(e.message) + '</p>'; }
+}
+$('#dlBtn')?.addEventListener('click', async () => {
+  const ids = $$('.dl-check:checked').map(x => x.value);
+  if (!ids.length) { $('#dlMsg').textContent = 'Select at least one model.'; return; }
+  const r = await post('/api/downloads', { model_ids: ids });
+  $('#dlMsg').textContent = `Started ${r.length} download(s) — progress below and in Models & Hardware. Safe to close the tab; downloads continue and resume.`;
+  loadTierPlan();
+});
+
 // ---------- wizard ----------
 $('#wizardForm')?.addEventListener('submit', async e => {
   e.preventDefault();
@@ -157,7 +195,7 @@ $('#produceForm')?.addEventListener('submit', async e => {
   const f = new FormData(e.target);
   $('#produceMsg').textContent = 'Queuing production… rendering happens locally.';
   try {
-    const r = await post('/api/produce', { topic: f.get('topic'), niche: f.get('niche') || null,
+    const r = await post('/api/produce', { topic: f.get('topic'), niche: f.get('niche') || null, channel_id: selectedChannelId(),
       target_minutes: parseFloat(f.get('minutes') || '5'), force: !!f.get('force') });
     $('#produceMsg').textContent = `Job ${r.job_id} queued — watch the Production Queue.`;
     go('queue');
@@ -184,13 +222,13 @@ $('#addCompBtn')?.addEventListener('click', async () => {
 });
 $('#pollAllBtn')?.addEventListener('click', async () => { const r = await post('/api/competitors/poll-all'); $('#pollMsg').textContent = JSON.stringify(r); loadResearch(); });
 $('#resBtn')?.addEventListener('click', async () => {
-  const r = await post('/api/research/report', { topic: $('#resTopic').value, niche: $('#resNiche').value, queue: $('#resQueue').checked });
+  const r = await post('/api/research/report', { topic: $('#resTopic').value, niche: $('#resNiche').value, channel_id: selectedChannelId(), queue: $('#resQueue').checked });
   $('#resOut').textContent = JSON.stringify(r.report, null, 2).slice(0, 6000);
   loadResearch();
 });
 $('#nicheBtn')?.addEventListener('click', async () => {
   const seeds = $('#nicheSeeds').value.split('\n').map(s => s.trim()).filter(Boolean);
-  const r = await post('/api/research/niche-discovery', { seeds, niche: $('#resNiche').value });
+  const r = await post('/api/research/niche-discovery', { seeds, niche: $('#resNiche').value, channel_id: selectedChannelId() });
   $('#nicheOut').innerHTML = r.map(x => `<div class="job"><strong>${esc(x.topic)}</strong> — score ${x.score} (${esc(x.verdict)})
     <div class="muted small">related competitor videos: ${x.related_competitor_videos} · tier ${esc(x.tier)}</div></div>`).join('');
 });
@@ -285,7 +323,7 @@ $('#diagBtn')?.addEventListener('click', async () => {
 });
 async function loadSettings() {
   const chans = await api('/api/channels');
-  const ch = chans[0];
+  const ch = chans.find(c => c.id === selectedChannelId()) || chans[0];
   if (ch) {
     const f = $('#channelForm');
     f.querySelector('[name=name]').value = ch.name || '';
@@ -301,7 +339,7 @@ async function loadSettings() {
 }
 $('#saveChannelBtn')?.addEventListener('click', async () => {
   const chans = await api('/api/channels');
-  const ch = chans[0]; if (!ch) return;
+  const ch = chans.find(c => c.id === selectedChannelId()) || chans[0]; if (!ch) return;
   const f = $('#channelForm');
   await api(`/api/channels/${ch.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: f.querySelector('[name=name]').value, niche: f.querySelector('[name=niche]').value,
@@ -329,7 +367,7 @@ async function refresh() {
   try {
     await loadFeatures(); await loadOverview(); await loadQueue(); await loadVideos();
     await loadResearch(); await loadAutopilot(); await loadAnalytics(); await loadStrategy();
-    await loadModels(); await loadHealth(); await loadSettings();
+    await loadModels(); await loadHealth(); await loadSettings();     await loadTierPlan(); await loadChannelSelector();
   } catch (e) { $('#healthLine').textContent = 'Backend unreachable: ' + e.message; }
 }
 refresh();

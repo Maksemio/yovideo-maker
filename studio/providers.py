@@ -216,8 +216,8 @@ class MLXLLMProvider:
     reloading per call would dominate every production run."""
     id = "mlx-qwen3"
 
-    def __init__(self, model_id: str = "mlx-community/Qwen3-8B-4bit"):
-        self.model_id = model_id
+    def __init__(self, model_id: str | None = None):
+        self.model_id = model_id or os.environ.get("STUDIO_LLM_MODEL_ID", "mlx-community/Qwen3-8B-4bit")
         self._model = None
         self._tokenizer = None
 
@@ -373,10 +373,13 @@ def estimate_duration_sec(text: str, wpm: float = 150.0) -> float:
 
 
 class MockTTSProvider:
-    """Near-silent wav with script-accurate durations (timing previews/tests)."""
+    """Soft-tone timing track (audible, so silence-QC can distinguish it from
+    real narration only via the provider label). For tests/previews — the
+    pipeline marks mock-voiced videos not-publish-ready."""
     id = "mock-tone-tts"
 
     def synthesize(self, text: str, out_path: Path) -> dict:
+        import math
         sr = 16000
         dur = estimate_duration_sec(text)
         n = int(sr * dur)
@@ -385,8 +388,13 @@ class MockTTSProvider:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(sr)
-            wf.writeframes(b"\x00\x00" * n)
-        return {"duration_sec": dur, "provider": self.id, "note": "silent timing track — do not publish"}
+            frames = bytearray()
+            for i in range(n):
+                env = min(1.0, i / 800) * min(1.0, (n - i) / 800)
+                v = int(math.sin(2 * math.pi * 220 * i / sr) * 0.03 * env * 32767)
+                frames += v.to_bytes(2, "little", signed=True)
+            wf.writeframes(bytes(frames))
+        return {"duration_sec": dur, "provider": self.id, "note": "tone timing track — do not publish"}
 
 
 class MacSayTTSProvider:
@@ -530,8 +538,105 @@ def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
     return brief + base_suffix, "template-suffix (brain unavailable)"
 
 
+def enhance_image_prompts(briefs: list[str], style_bible: str, llm) -> dict[int, str]:
+    """Batch prompt-engineering: ONE brain call for all scenes (was: one call
+    + reload per scene). Returns {index: prompt}; missing -> template suffix."""
+    suffix = (", cinematic digital illustration, warm consistent palette, "
+              "soft depth of field, no text, no watermark")
+    if style_bible:
+        suffix += f", style: {style_bible}"
+    fallback = {i: b + suffix for i, b in enumerate(briefs)}
+    if llm is None or isinstance(llm, TemplateLLM) or not briefs:
+        return fallback
+    listing = "\n".join(f"{i}: {b}" for i, b in enumerate(briefs))
+    prompt = (f"You are a prompt engineer for an image model. For each numbered scene brief, "
+              f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style, no text in image). "
+              f"Style bible: {style_bible or 'cinematic digital illustration, warm palette'}.\n{listing}\n"
+              'Return ONLY a JSON object mapping index-as-string to prompt, e.g. {"0": "...", "1": "..."}.')
+    try:
+        if hasattr(llm, "generate_text"):
+            out = llm.generate_text(prompt, max_tokens=min(8192, 220 * len(briefs) + 256))
+        else:
+            if not hasattr(llm, "_picked_model"):
+                llm._picked_model = llm.pick_free_text_model()
+            m = llm._picked_model
+            out = llm.complete(m["id"], [{"role": "user", "content": prompt}], pricing=m["pricing"])
+        import json as _json
+        s, e = out.find("{"), out.rfind("}")
+        data = _json.loads(out[s:e + 1])
+        result = dict(fallback)
+        for k, v in data.items():
+            try:
+                idx = int(k)
+                if 0 <= idx < len(briefs) and len(str(v)) >= 20:
+                    result[idx] = str(v)[:400]
+            except Exception:
+                continue
+        return result
+    except Exception:
+        return fallback
+
+
 # --------------------------------------------------------------------------
-# Router — env override wins; "auto" uses on-device benchmark results when a
+# Upscalers (small-gen -> target resolution)
+# --------------------------------------------------------------------------
+class LanczosUpscaler:
+    id = "lanczos"
+
+    def upscale(self, image_path: Path, target_w: int, target_h: int, out_path: Path) -> Path:
+        from PIL import Image
+        img = Image.open(image_path).convert("RGB")
+        if img.size != (target_w, target_h):
+            img = img.resize((target_w, target_h), Image.LANCZOS)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path, "PNG")
+        return out_path
+
+
+def _pil_image_size(p: Path) -> tuple[int, int]:
+    from PIL import Image
+    with Image.open(p) as im:
+        return im.size
+
+
+class RealESRGANUpscaler:
+    """AI 4x upscale. Requires the optional `realesrgan` stack; falls back to
+    Lanczos (recorded) when unavailable — never fails the video."""
+    id = "realesrgan-x4plus"
+
+    def upscale(self, image_path: Path, target_w: int, target_h: int, out_path: Path) -> Path:
+        try:
+            import torch
+            from basicsr.archs.rrdbnet_arch import RRDBNet
+            from realesrgan import RealESRGANer
+        except Exception:
+            return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
+        weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus.pth"
+        if not weights.exists():
+            import urllib.request
+            weights.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(
+                "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth", weights)
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
+        up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=0,
+                          half=True, device=device)
+        _, out = up.enhance(str(image_path), outscale=target_w / max(1, _pil_image_size(image_path)[0]))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out.save(out_path)
+        return out_path
+
+
+def get_upscaler() -> object:
+    mode = os.environ.get("STUDIO_UPSCALER", "auto")
+    if mode == "realesrgan":
+        return RealESRGANUpscaler()
+    if mode == "lanczos":
+        return LanczosUpscaler()
+    # auto: Lanczos unless realesrgan importable (benchmark-gated in practice)
+    if importlib.util.find_spec("realesrgan") is not None:
+        return RealESRGANUpscaler()
+    return LanczosUpscaler()
 # store is supplied, else what's installed. Always ends at a working local
 # provider; selection is recorded on assets/metadata, never silent.
 # --------------------------------------------------------------------------
@@ -551,6 +656,13 @@ def _installed(name: str) -> bool:
 
 _DIFFUSERS_SINGLETON = None
 _KOKORO_SINGLETON = None
+_LLM_SINGLETONS: dict = {}
+
+
+def _llm_cached(key: str, factory):
+    if key not in _LLM_SINGLETONS:
+        _LLM_SINGLETONS[key] = factory()
+    return _LLM_SINGLETONS[key]
 
 
 def get_image_provider(store=None) -> object:
@@ -587,13 +699,15 @@ def get_tts_provider(store=None) -> object:
 
 
 def get_llm_provider(strict_free: bool = True, store=None):
+    """Singleton-cached: an MLX reload per call (the old per-scene bug) cost
+    seconds + a catalogue fetch per scene. One instance per mode/model."""
     mode = os.environ.get("STUDIO_LLM_PROVIDER", "auto")
     if mode == "openrouter":
-        return OpenRouterProvider(strict_free=strict_free)
+        return _llm_cached(f"or:{strict_free}", lambda: OpenRouterProvider(strict_free=strict_free))
     if mode == "mlx":
-        return MLXLLMProvider()
+        return _llm_cached("mlx:env", lambda: MLXLLMProvider())
     if mode == "template":
-        return TemplateLLM()
+        return _llm_cached("template", TemplateLLM)
     # auto: BRAIN_BOOST setting decides cloud-first vs local-first; default local-first.
     boost = "auto"
     if store is not None:
@@ -603,11 +717,13 @@ def get_llm_provider(strict_free: bool = True, store=None):
             pass
     have_key = bool(os.environ.get("STUDIO_OPENROUTER_KEY")) and _installed("httpx")
     if boost == "cloud" and have_key:
-        return OpenRouterProvider(strict_free=strict_free)
+        return _llm_cached(f"or:{strict_free}", lambda: OpenRouterProvider(strict_free=strict_free))
     if _bench_ok(store, "mlx-qwen3-8b-4bit"):
-        return MLXLLMProvider()
+        return _llm_cached("mlx:8b", lambda: MLXLLMProvider("mlx-community/Qwen3-8B-4bit"))
+    if _bench_ok(store, "mlx-qwen3-4b-4bit"):
+        return _llm_cached("mlx:4b", lambda: MLXLLMProvider("mlx-community/Qwen3-4B-4bit"))
     if boost != "local" and have_key:
-        return OpenRouterProvider(strict_free=strict_free)
+        return _llm_cached(f"or:{strict_free}", lambda: OpenRouterProvider(strict_free=strict_free))
     if _installed("mlx_lm"):
-        return MLXLLMProvider()
-    return TemplateLLM()
+        return _llm_cached("mlx:env", lambda: MLXLLMProvider())
+    return _llm_cached("template", TemplateLLM)

@@ -1,0 +1,891 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle, BarChart3, Bot, CheckCircle2, Clapperboard, Cpu, Download, Film,
+  Gauge, HeartPulse, Home, Layers, Play, RefreshCw, Telescope, Rocket, Settings as SettingsIcon,
+  Sparkles, Wand2, XCircle, Zap, ChevronRight, ChevronLeft, Save, OctagonX, LineChart as LineChartIcon,
+} from 'lucide-react';
+import { api, get, patch, post, toast, fmtDate } from './api';
+
+type AnyObj = any;
+const VIEWS = ['overview', 'wizard', 'studio', 'queue', 'research', 'autopilot', 'videos', 'analytics', 'strategy', 'models', 'health', 'settings'] as const;
+type View = (typeof VIEWS)[number];
+
+function useHashView(): [View, (v: View) => void] {
+  const initial = () => {
+    const h = location.hash.replace('#/', '') as View;
+    return (VIEWS as readonly string[]).includes(h) ? h : 'overview';
+  };
+  const [view, setView] = useState<View>(initial);
+  const go = (v: View) => { location.hash = '/' + v; setView(v); };
+  useEffect(() => {
+    const on = () => setView(initial());
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+  return [view, go];
+}
+
+function Sparkline({ points, color = 'var(--chart-1)' }: { points: number[]; color?: string }) {
+  if (!points.length) return <span className="muted small">no data</span>;
+  const max = Math.max(...points, 1);
+  const w = 160, h = 40;
+  const pts = points.map((p, i) => `${(i / Math.max(1, points.length - 1)) * w},${h - (p / max) * (h - 4) - 2}`).join(' ');
+  return (
+    <svg width={w} height={h} aria-hidden>
+      <polyline points={pts} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" />
+      {points.map((p, i) => (
+        <circle key={i} cx={(i / Math.max(1, points.length - 1)) * w} cy={h - (p / max) * (h - 4) - 2} r="2.5" fill={color} />
+      ))}
+    </svg>
+  );
+}
+
+function Progress({ value }: { value: number }) {
+  return <div className="progress" role="progressbar" aria-valuenow={Math.round(value)}><i style={{ width: `${Math.min(100, Math.max(0, value))}%` }} /></div>;
+}
+
+function Pill({ s }: { s: string }) { return <span className={`pill ${s}`}>{s}</span>; }
+
+function JobRow({ j, onEdit, onRetry }: { j: AnyObj; onEdit?: (id: string) => void; onRetry?: (id: string) => void }) {
+  const stage = j.checkpoint?.stage || '—';
+  return (
+    <div className="job">
+      <div className="job-head"><strong>{j.payload?.topic || j.kind}</strong><Pill s={j.state} /></div>
+      <div className="muted small">stage: {stage} · attempts {j.attempts} · {fmtDate(j.created_at)}{j.error ? ` · ${j.error}` : ''}</div>
+      <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+        {onEdit && j.checkpoint?.script && <button className="btn small" onClick={() => onEdit(j.id)}>Edit script</button>}
+        {onRetry && (j.state === 'failed' || j.state === 'paused') && <button className="btn small" onClick={() => onRetry(j.id)}>Retry / resume</button>}
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [view, go] = useHashView();
+  const [features, setFeatures] = useState<AnyObj>({});
+  const [hardware, setHardware] = useState<AnyObj>({});
+  const [jobs, setJobs] = useState<AnyObj[]>([]);
+  const [videos, setVideos] = useState<AnyObj[]>([]);
+  const [channels, setChannels] = useState<AnyObj[]>([]);
+  const [channelId, setChannelId] = useState<string>(localStorage.getItem('studio-channel') || '');
+  const [toasts, setToasts] = useState<{ id: number; msg: string; kind: string }[]>([]);
+  const [tick, setTick] = useState(0);
+  const [editingJob, setEditingJob] = useState<string>('');
+  const [scenes, setScenes] = useState<AnyObj[]>([]);
+  const [wizardStep, setWizardStep] = useState(0);
+
+  useEffect(() => {
+    const h = (e: any) => {
+      const id = Date.now() + Math.random();
+      setToasts(t => [...t.slice(-3), { id, msg: e.detail.message, kind: e.detail.kind }]);
+      setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 4500);
+    };
+    window.addEventListener('studio-toast', h);
+    return () => window.removeEventListener('studio-toast', h);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [f, hw, js, vs, cs] = await Promise.all([
+        get('/api/features').catch(() => ({})), get('/api/hardware').catch(() => ({})),
+        get('/api/jobs').catch(() => []), get('/api/videos').catch(() => []), get('/api/channels').catch(() => []),
+      ]);
+      setFeatures(f || {}); setHardware(hw || {}); setJobs(js || []); setVideos(vs || []); setChannels(cs || []);
+      if (!channelId && cs?.[0]) { setChannelId(cs[0].id); localStorage.setItem('studio-channel', cs[0].id); }
+    } catch { /* surfaced via toasts on actions */ }
+  }, [channelId]);
+
+  useEffect(() => { refresh(); }, [refresh, view, tick]);
+
+  // SSE for live job updates with polling fallback
+  useEffect(() => {
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/events/stream');
+      es.onmessage = () => setTick(t => t + 1);
+    } catch { /* poll fallback below */ }
+    const iv = setInterval(() => setTick(t => t + 1), 10000);
+    return () => { es?.close(); clearInterval(iv); };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = localStorage.getItem('studio-theme') || 'deep-dark';
+  }, []);
+
+  const setFeature = async (key: string, value: string) => {
+    try {
+      if (key === 'STRICT_FREE_MODE') await post('/api/settings', { strict_free_mode: value === '1' });
+      else await post('/api/features', { key, value });
+      toast(`${key} = ${value}`);
+      refresh();
+    } catch (e: any) { toast(e.message, 'err'); }
+  };
+
+  const retryJob = async (id: string) => { try { await api(`/api/jobs/${id}/retry`, { method: 'POST' }); toast('Job re-queued'); refresh(); } catch (e: any) { toast(e.message, 'err'); } };
+  const openScript = async (id: string) => {
+    try {
+      const d = await get(`/api/jobs/${id}/script`);
+      setScenes((d.script?.scenes || []).map((s: any) => ({ ...s })));
+      setEditingJob(id);
+    } catch (e: any) { toast(e.message, 'err'); }
+  };
+
+  const failedCount = jobs.filter(j => j.state === 'failed').length;
+  const runningCount = jobs.filter(j => j.state === 'running').length;
+  const navItems: { id: View; label: string; icon: any; badge?: number }[] = [
+    { id: 'overview', label: 'Overview', icon: Home },
+    { id: 'wizard', label: 'Setup Wizard', icon: Wand2 },
+    { id: 'studio', label: 'AI Studio', icon: Clapperboard },
+    { id: 'queue', label: 'Production Queue', icon: Layers, badge: runningCount || undefined },
+    { id: 'research', label: 'Research', icon: Telescope },
+    { id: 'autopilot', label: 'Autopilot', icon: Bot },
+    { id: 'videos', label: 'Library', icon: Film },
+    { id: 'analytics', label: 'Analytics', icon: LineChartIcon },
+    { id: 'strategy', label: 'Strategy & Learning', icon: BarChart3 },
+    { id: 'models', label: 'Models & Hardware', icon: Cpu },
+    { id: 'health', label: 'System Health', icon: HeartPulse, badge: failedCount || undefined },
+    { id: 'settings', label: 'Settings', icon: SettingsIcon },
+  ];
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="logo"><Play size={20} fill="currentColor" /></div>
+          <div className="bt"><strong>Studio</strong><span>Autonomous YouTube</span></div>
+        </div>
+        <nav aria-label="Primary">
+          {navItems.map(n => (
+            <button key={n.id} className={view === n.id ? 'active' : ''} aria-current={view === n.id ? 'page' : undefined}
+              onClick={() => go(n.id)}>
+              <n.icon size={18} /><span className="label">{n.label}</span>
+              {n.badge ? <span className="count">{n.badge}</span> : null}
+            </button>
+          ))}
+        </nav>
+        <div className="side-foot">
+          <label className="label muted small" htmlFor="channelSel">Channel</label>
+          <select id="channelSel" value={channelId} onChange={e => { setChannelId(e.target.value); localStorage.setItem('studio-channel', e.target.value); refresh(); }}>
+            {channels.length === 0 && <option value="">No channel yet</option>}
+            {channels.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          <span className={`badge ${features.STRICT_FREE_MODE ? 'ok' : 'warn'}`}>
+            {features.STRICT_FREE_MODE ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+            STRICT_FREE_MODE {features.STRICT_FREE_MODE ? 'FREE ONLY' : 'OFF'}
+          </span>
+          <span className="muted small">{hardware.ffmpeg_available ? 'Backend ● FFmpeg ✓' : 'Backend ● FFmpeg missing'}</span>
+        </div>
+      </aside>
+
+      <main>
+        {view === 'overview' && <Overview go={go} hardware={hardware} jobs={jobs} videos={videos} features={features} onEdit={openScript} onRetry={retryJob} />}
+        {view === 'wizard' && <Wizard step={wizardStep} setStep={setWizardStep} channelId={channelId} channels={channels} refresh={refresh} go={go} />}
+        {view === 'studio' && <Studio channelId={channelId} go={go} />}
+        {view === 'queue' && (
+          <QueueView jobs={jobs} onEdit={openScript} onRetry={retryJob} editingJob={editingJob} scenes={scenes} setScenes={setScenes} refresh={refresh} />
+        )}
+        {view === 'research' && <Research channelId={channelId} />}
+        {view === 'autopilot' && <Autopilot features={features} setFeature={setFeature} refresh={refresh} />}
+        {view === 'videos' && <Library videos={videos} refresh={refresh} />}
+        {view === 'analytics' && <Analytics />}
+        {view === 'strategy' && <Strategy channelId={channelId} />}
+        {view === 'models' && <Models />}
+        {view === 'health' && <Health go={go} onRetry={retryJob} />}
+        {view === 'settings' && <Settings channels={channels} channelId={channelId} features={features} setFeature={setFeature} refresh={refresh} />}
+      </main>
+
+      <div className="toastbox" aria-live="polite">
+        {toasts.map(t => <div key={t.id} className={`toast ${t.kind === 'err' ? 'err' : t.kind === 'info' ? 'info' : ''}`}>{t.msg}</div>)}
+      </div>
+    </div>
+  );
+}
+
+/* ================= Overview ================= */
+function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry }: any) {
+  const done = videos.filter((v: any) => v.status === 'rendered_qc_pass').length;
+  const failed = jobs.filter((j: any) => j.state === 'failed');
+  const bw = videos.filter((v: any) => v.metadata?.stt_verify?.mode === 'mlx-whisper').length;
+  return (
+    <section>
+      <h1>Overview</h1>
+      <p className="muted">Your local production command centre. Everything runs on this Mac — connections only add depth.</p>
+      {features.WIZARD_DONE !== '1' && (
+        <div className="panel" style={{ borderColor: 'var(--accent)', display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <Sparkles size={20} color="var(--accent)" />
+          <span><strong>Finish setup once:</strong> channel, niche, voice, autonomy, models for this Mac.</span>
+          <button className="btn primary" onClick={() => go('wizard')}>Open Setup Wizard</button>
+          <button className="btn ghost" onClick={async () => { await post('/api/wizard/complete'); toast('Wizard skipped — you can reopen it anytime'); location.reload(); }}>Skip for now</button>
+        </div>
+      )}
+      <div className="cards">
+        {[
+          ['Mac', `${hardware.chip || '—'}`, `${hardware.total_ram_gb || '—'} GB · ${hardware.cpu_cores || '—'} cores · tier ${hardware.tier || '—'}`],
+          ['Videos ready', String(done), `${videos.length} total in library`],
+          ['Running jobs', String(jobs.filter((j: any) => j.state === 'running').length), `${failed.length} failed — see Health`],
+          ['Autopilot', features.AUTOPILOT_ENABLED === '1' ? 'ON' : 'OFF', features.AUTO_UPLOAD === '1' ? 'auto-upload on' : 'auto-upload off'],
+          ['Whisper verified', String(bw), 'videos with narration check'],
+          ['Free disk', `${hardware.free_disk_gb ?? '—'} GB`, 'models + renders live here'],
+        ].map(([k, v, sub]) => (
+          <div className="card" key={k}><div className="k">{k}</div><div className="v">{v}</div><div className="muted small">{sub}</div></div>
+        ))}
+      </div>
+      {(failed.length > 0) && (
+        <div className="panel" style={{ borderColor: 'var(--bad)' }}>
+          <h2><AlertTriangle size={16} style={{ verticalAlign: -2 }} /> Needs attention</h2>
+          {failed.slice(0, 3).map((j: any) => <JobRow key={j.id} j={j} onRetry={onRetry} />)}
+          <button className="btn small" onClick={() => go('health')}>Open System Health</button>
+        </div>
+      )}
+      <div className="panel">
+        <h2>Hardware profile</h2>
+        <p><strong>{hardware.chip}</strong> · {hardware.os_version} · {hardware.architecture} · inference budget {hardware.inference_budget_gb} GB</p>
+        <p className="muted">{(hardware.notes || []).join(' ')}</p>
+        <Sparkline points={videos.map((v: any) => v.quality_score || 0)} />
+        <div className="muted small">QC scores of rendered videos</div>
+      </div>
+      <div className="panel"><h2>Recent jobs</h2>
+        {jobs.slice(0, 5).map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} />)}
+        {jobs.length === 0 && <EmptyState icon={Clapperboard} text="No jobs yet — produce your first video in AI Studio." action={() => go('studio')} actionLabel="Open AI Studio" />}
+      </div>
+    </section>
+  );
+}
+
+function EmptyState({ icon: Icon, text, action, actionLabel }: any) {
+  return (
+    <div style={{ textAlign: 'center', padding: '28px 12px' }}>
+      <Icon size={34} color="var(--faint)" />
+      <p className="muted">{text}</p>
+      {action && <button className="btn primary" onClick={action}>{actionLabel}</button>}
+    </div>
+  );
+}
+
+/* ================= Wizard ================= */
+function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
+  const [tierData, setTierData] = useState<any>(null);
+  const [dlJobs, setDlJobs] = useState<any[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const formRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    get('/api/tiers').then(t => {
+      setTierData(t);
+      const det = t.plans.find((p: any) => p.tier === t.detected_tier);
+      if (det) setSelected(det.models.map((m: any) => m.id));
+    }).catch(() => {});
+    const iv = setInterval(() => get('/api/downloads').then(setDlJobs).catch(() => {}), 4000);
+    return () => clearInterval(iv);
+  }, []);
+
+  const saveAll = async (finish: boolean) => {
+    const f = formRef.current; if (!f) return;
+    const fd = new FormData(f);
+    const brand = { visual_style: fd.get('visual_style'), voice: fd.get('voice'), palette: fd.get('palette'),
+                    output_resolution: fd.get('resolution') };
+    let chId = channelId || channels[0]?.id;
+    if (chId) {
+      await patch(`/api/channels/${chId}`, { name: fd.get('name') || undefined, niche: fd.get('niche') || undefined,
+        language: fd.get('language') || undefined, brand });
+    } else {
+      const ch = await post('/api/channels', { name: fd.get('name') || 'My Channel', niche: fd.get('niche') || '', language: fd.get('language') || 'en' });
+      chId = ch.id;
+      await patch(`/api/channels/${ch.id}`, { brand });
+    }
+    await post('/api/features', { key: 'AUTOPILOT_ENABLED', value: fd.get('autopilot') ? '1' : '0' });
+    await post('/api/features', { key: 'AUTO_UPLOAD', value: fd.get('autoupload') ? '1' : '0' });
+    await post('/api/features', { key: 'VISIBILITY', value: String(fd.get('visibility') || 'private') });
+    await post('/api/settings', { strict_free_mode: !!fd.get('strict') });
+    await post('/api/schedules', { channel_id: chId, kind: 'research', config: { interval_hours: 24 }, enabled: true });
+    await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!fd.get('autopilot') });
+    if (finish) { await post('/api/wizard/complete'); toast('Setup saved — welcome to the studio'); go('overview'); }
+    else toast('Saved');
+    refresh();
+  };
+
+  const steps = ['Channel', 'Models for this Mac', 'Brand & voice', 'Autonomy'];
+  const det = tierData?.plans?.find((p: any) => p.tier === tierData.detected_tier);
+  return (
+    <section>
+      <h1>Setup Wizard</h1>
+      <p className="muted">Configure once. Every connection is optional and skippable — the studio works fully local.</p>
+      <div className="wiz-steps" role="tablist" aria-label="Wizard steps">
+        {steps.map((s, i) => <button key={s} className={`step ${i === step ? 'on' : ''}`} onClick={() => setStep(i)}>{i + 1} · {s}</button>)}
+      </div>
+      <form ref={formRef} className="panel form" onSubmit={e => e.preventDefault()}>
+        {step === 0 && (<>
+          <h2>Channel</h2>
+          <label className="fl">Channel name<input name="name" placeholder="My Channel" /></label>
+          <label className="fl">Niche<input name="niche" placeholder="science explained" /></label>
+          <label className="fl">Language<input name="language" defaultValue="en" /></label>
+          <label className="fl">Output resolution
+            <select name="resolution" defaultValue="1280x720">
+              <option value="1280x720">720p (1280×720)</option><option value="1920x1080">1080p (1920×1080)</option>
+              <option value="2560x1440">1440p (2560×1440)</option><option value="3840x2160">4K (3840×2160)</option>
+            </select></label>
+        </>)}
+        {step === 1 && (<>
+          <h2>Models for this Mac {det && <span className="muted small">— {det.label}, ≈{det.total_gb} GB recommended set</span>}</h2>
+          <p className="muted small">Downloaded only if you confirm. Resumable, cancellable, benchmarked after download. System tools (FFmpeg etc.) come from <code>./install.sh</code>.</p>
+          {tierData?.plans?.map((p: any) => (
+            <div className="job" key={p.tier}>
+              <strong>{p.label}</strong> <span className="muted small">≈{p.total_gb} GB</span>
+              {p.models.map((m: any) => (
+                <label className="fl check" key={m.id}>
+                  <input type="checkbox" checked={selected.includes(m.id)}
+                    onChange={e => setSelected(s => e.target.checked ? [...s, m.id] : s.filter(x => x !== m.id))} />
+                  {m.id} <span className="muted small">(~{m.size_gb} GB)</span>
+                </label>
+              ))}
+            </div>
+          ))}
+          <button type="button" className="btn primary" onClick={async () => {
+            const r = await post('/api/downloads', { model_ids: selected });
+            toast(`Started ${r.length} download(s) — progress below`);
+          }}><Download size={16} /> Download selected models</button>
+          {dlJobs.map((j: any) => (
+            <div key={j.id}><div className="muted small">{j.model_id}: {j.status} {j.downloaded_gb}/{j.size_gb} GB</div>
+              <Progress value={j.size_gb ? (j.downloaded_gb / j.size_gb) * 100 : 0} /></div>
+          ))}
+        </>)}
+        {step === 2 && (<>
+          <h2>Brand &amp; voice</h2>
+          <label className="fl">Visual style bible<input name="visual_style" placeholder="cinematic digital illustration, warm palette" /></label>
+          <label className="fl">Voice<input name="voice" placeholder="af_heart (Kokoro)" /></label>
+          <label className="fl">Palette<input name="palette" placeholder="#5b8cff, #ffb86b" /></label>
+        </>)}
+        {step === 3 && (<>
+          <h2>Autonomy &amp; publishing</h2>
+          <label className="fl check"><input type="checkbox" name="autopilot" /> Enable Autopilot scheduler</label>
+          <label className="fl check"><input type="checkbox" name="autoupload" defaultChecked /> Auto-upload when YouTube connected (QC must pass)</label>
+          <label className="fl">Visibility after upload
+            <select name="visibility" defaultValue="private"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+          <label className="fl check"><input type="checkbox" name="strict" defaultChecked /> STRICT_FREE_MODE — verified-free/local only</label>
+          <p className="muted small">YouTube/OpenRouter connect later in Settings. Skipping is fine.</p>
+        </>)}
+        <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+          <button type="button" className="btn" disabled={step === 0} onClick={() => setStep(Math.max(0, step - 1))}><ChevronLeft size={16} /> Back</button>
+          {step < 3
+            ? <button type="button" className="btn primary" onClick={() => setStep(step + 1)}>Next <ChevronRight size={16} /></button>
+            : <button type="button" className="btn primary" onClick={() => saveAll(true)}><Save size={16} /> Save setup &amp; open dashboard</button>}
+          <button type="button" className="btn ghost" onClick={() => saveAll(false)}>Save draft</button>
+          <button type="button" className="btn ghost" onClick={async () => { await post('/api/wizard/complete'); toast('Wizard skipped'); go('overview'); }}>Skip setup</button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
+/* ================= Studio ================= */
+function Studio({ channelId, go }: any) {
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  return (
+    <section>
+      <h1>AI Studio</h1>
+      <p className="muted">Manual production: research gate → script → fact-check → visuals → voice → verify → render (VideoToolbox) → QC v2 → export/publish.</p>
+      <form className="panel form" onSubmit={async e => {
+        e.preventDefault(); setBusy(true); setMsg('Queuing production…');
+        const f = new FormData(e.currentTarget as HTMLFormElement);
+        try {
+          const r = await post('/api/produce', { topic: f.get('topic'), niche: f.get('niche') || null, channel_id: channelId || null,
+            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '1280x720'), force: !!(f as any).force?.checked });
+          setMsg(`Job ${r.job_id} queued.`); toast('Production queued'); go('queue');
+        } catch (err: any) { setMsg('Error: ' + err.message); toast(err.message, 'err'); }
+        setBusy(false);
+      }}>
+        <label className="fl">Video topic<input name="topic" required placeholder="Why the Moon has phases, explained for beginners" /></label>
+        <label className="fl">Niche<input name="niche" placeholder="science explained" /></label>
+        <label className="fl">Length (minutes)<input name="minutes" type="number" step="0.5" min="0.5" defaultValue={5} /></label>
+        <label className="fl">Output resolution
+          <select name="resolution" defaultValue="1280x720">
+            <option value="1280x720">720p</option><option value="1920x1080">1080p</option>
+            <option value="2560x1440">1440p</option><option value="3840x2160">4K</option>
+          </select></label>
+        <label className="fl check"><input type="checkbox" name="force" /> Force even if idea score is weak</label>
+        <button className="btn primary" type="submit" disabled={busy}>{busy ? 'Queuing…' : <><Zap size={16} /> Produce video</>}</button>
+        <p className="muted">{msg}</p>
+      </form>
+      <div className="panel"><h2>Pipeline</h2>
+        <div className="pipeline">
+          {['Research', 'Script', 'Fact-check', 'Storyboard', 'Visuals', 'Voice', 'Verify', 'Render', 'QC', 'Publish'].map((s, i, a) => (
+            <React.Fragment key={s}><span className="step">{s}</span>{i < a.length - 1 && <ChevronRight size={14} color="var(--faint)" />}</React.Fragment>
+          ))}
+        </div>
+        <p className="muted small">Edit scripts / regenerate scenes from the Queue. Preview renders keep approvals fast.</p>
+      </div>
+    </section>
+  );
+}
+
+/* ================= Queue ================= */
+function QueueView({ jobs, onEdit, onRetry, editingJob, scenes, setScenes, refresh }: any) {
+  const save = async () => {
+    await post(`/api/jobs/${editingJob}/script`, { scenes });
+    toast('Script saved — downstream stages re-queued'); refresh();
+  };
+  const regen = async (idx: number) => {
+    try { const r = await api(`/api/jobs/${editingJob}/scenes/${idx}/regen-image`, { method: 'POST' }); toast(`Scene ${idx} image regenerated (${r.provider})`); }
+    catch (e: any) { toast(e.message, 'err'); }
+  };
+  return (
+    <section>
+      <h1>Production Queue</h1>
+      <p className="muted">Durable, checkpointed jobs. Crash/sleep resumes — never restarts, never duplicates.</p>
+      <div className="master">
+        <div>{jobs.map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} />)}
+          {jobs.length === 0 && <EmptyState icon={Layers} text="No jobs yet." />}</div>
+        <div>
+          {editingJob ? (
+            <div className="panel">
+              <h2>Script editor</h2>
+              <p className="muted small">Edit narration per scene, save to re-render; regenerate any scene image below.</p>
+              {scenes.map((s: any, i: number) => (
+                <div className="job" key={i}>
+                  <strong>Scene {i} — {s.section || ''}</strong>
+                  <textarea rows={3} style={{ width: '100%', marginTop: 8 }} value={s.narration}
+                    onChange={e => setScenes((prev: any[]) => prev.map((x, xi) => xi === i ? { ...x, narration: e.target.value } : x))} />
+                  <button className="btn small" type="button" onClick={() => regen(i)}><RefreshCw size={14} /> Regenerate image</button>
+                </div>
+              ))}
+              <button className="btn primary" onClick={save}><Save size={15} /> Save script &amp; re-queue</button>
+            </div>
+          ) : <div className="panel"><p className="muted">Select “Edit script” on a job to revise narration or regenerate a scene image.</p></div>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ================= Research ================= */
+function Research({ channelId }: any) {
+  const [comps, setComps] = useState<any[]>([]);
+  const [ideas, setIdeas] = useState<any[]>([]);
+  const [reports, setReports] = useState<any[]>([]);
+  const [report, setReport] = useState<any>(null);
+  const [niches, setNiches] = useState<any[]>([]);
+  const [msg, setMsg] = useState('');
+  const load = useCallback(async () => {
+    setComps(await get('/api/competitors').catch(() => []));
+    setIdeas(await get(`/api/ideas${channelId ? `?channel_id=${channelId}` : ''}`).catch(() => []));
+    setReports(await get('/api/research/reports').catch(() => []));
+  }, [channelId]);
+  useEffect(() => { load(); }, [load]);
+
+  const fileText = async (id: string) => { const el = document.getElementById(id) as HTMLInputElement; return el?.files?.[0] ? await el.files[0].text() : ''; };
+
+  return (
+    <section>
+      <h1>Research — auto-study engine</h1>
+      <p className="muted">Tier 1 (no key): competitor RSS + CSV import. Tier 2 (API connected): view-velocity analytics. Every report shows its tier.</p>
+
+      <div className="panel form" onSubmit={e => e.preventDefault()}>
+        <h2>Competitors</h2>
+        <label className="fl">Name<input id="compName" placeholder="Competitor channel" /></label>
+        <label className="fl">Channel URL or ID<input id="compUrl" placeholder="https://youtube.com/@channel or UC…" /></label>
+        <label className="fl">RSS URL (optional)<input id="compRss" placeholder="https://www.youtube.com/feeds/videos.xml?channel_id=UC…" /></label>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn primary" type="button" onClick={async () => {
+            await post('/api/competitors', { name: (document.getElementById('compName') as HTMLInputElement).value, channel_url: (document.getElementById('compUrl') as HTMLInputElement).value, rss_url: (document.getElementById('compRss') as HTMLInputElement).value, channel_id: channelId || null });
+            load(); toast('Competitor added');
+          }}>Add competitor</button>
+          <button className="btn" type="button" onClick={async () => { const r = await post('/api/competitors/poll-all'); setMsg(JSON.stringify(r)); load(); }}>Poll all RSS feeds</button>
+        </div>
+        {msg && <p className="muted small">{msg}</p>}
+        {comps.map((c: any) => (
+          <div className="job" key={c.id}><strong>{c.name}</strong>
+            <div className="muted small">{c.rss_url || c.channel_url}</div>
+            <button className="btn small" onClick={async () => { await post(`/api/competitors/${c.id}/poll`); toast('Feed polled'); load(); }}>Poll RSS now</button></div>
+        ))}
+        {comps.length === 0 && <EmptyState icon={Telescope} text="No competitors tracked yet — add a channel URL above (no API key needed)." />}
+      </div>
+
+      <div className="panel form" onSubmit={e => e.preventDefault()}>
+        <h2>Deep research report</h2>
+        <label className="fl">Topic<input id="resTopic" placeholder="How gravity works explained for beginners" /></label>
+        <label className="fl">Niche<input id="resNiche" placeholder="science explained" /></label>
+        <label className="fl check"><input type="checkbox" id="resQueue" /> Queue as idea if score passes</label>
+        <button className="btn primary" type="button" onClick={async () => {
+          const r = await post('/api/research/report', { topic: (document.getElementById('resTopic') as HTMLInputElement).value, niche: (document.getElementById('resNiche') as HTMLInputElement).value, channel_id: channelId || null, queue: (document.getElementById('resQueue') as HTMLInputElement).checked });
+          setReport(r.report); load(); toast(`Report ready — score ${r.report.score} (${r.report.tier})`);
+        }}><Rocket size={16} /> Generate report</button>
+        {report && (
+          <div>
+            <p><strong>{report.topic}</strong> — score <strong>{report.score}</strong> · {report.verdict} · <span className="badge ok">{report.tier}</span></p>
+            <p className="muted small">Tracked competitor videos: {report.evidence.competitor_videos_tracked} · related: {report.evidence.related_competitor_videos}</p>
+            <h3>Breakouts</h3>
+            {report.evidence.breakouts?.length ? report.evidence.breakouts.map((b: any, i: number) => <p key={i} className="small">▸ {b.title} — {b.multiple}× channel median ({b.views_per_day}/day)</p>) : <p className="muted small">None detected (needs imported/API view data).</p>}
+            <h3>Topic clusters</h3>
+            <p className="small">{(report.evidence.topic_clusters || []).map((c: any) => `${c.term} (${c.videos})`).join(' · ') || '—'}</p>
+            <h3>Related examples</h3>
+            {(report.evidence.related_examples || []).map((x: any, i: number) => <p key={i} className="small">▸ {x.title}</p>)}
+            <h3>Original angle</h3><p className="small">{report.original_angle_hint}</p>
+            <h3>Unknowns</h3><p className="muted small">{(report.unknowns || []).join(' · ')}</p>
+          </div>
+        )}
+      </div>
+
+      <div className="panel form" onSubmit={e => e.preventDefault()}>
+        <h2>Niche discovery (auto-suggests from tracked competitors when empty)</h2>
+        <label className="fl">Seed topics, one per line<textarea id="nicheSeeds" rows={3} placeholder="Leave empty to auto-suggest from competitor clusters" /></label>
+        <button className="btn primary" type="button" onClick={async () => {
+          const seeds = (document.getElementById('nicheSeeds') as HTMLTextAreaElement).value.split('\n').map(s => s.trim()).filter(Boolean);
+          setNiches(await post('/api/research/niche-discovery', { seeds, niche: (document.getElementById('resNiche') as HTMLInputElement).value, channel_id: channelId || null }));
+        }}>Rank topics</button>
+        {niches.map((x: any, i: number) => (
+          <div className="job" key={i}><strong>{x.topic}</strong> — score {x.score} ({x.verdict})
+            <div className="muted small">related competitor videos: {x.related_competitor_videos} · tier {x.tier}</div></div>
+        ))}
+      </div>
+
+      <div className="panel form">
+        <h2>Import data (CSV)</h2>
+        <label className="fl">Competitor<select id="importCompSel">{comps.map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+        <input type="file" id="compCsvFile" accept=".csv" aria-label="Competitor CSV" onChange={async e => {
+          const text = await (e.target as HTMLInputElement).files![0].text();
+          const r = await post('/api/import/competitor-csv', { text, competitor_id: (document.getElementById('importCompSel') as HTMLSelectElement).value });
+          toast(`Imported ${r.imported} competitor videos`); load();
+        }} />
+        <label className="fl">Own-channel metrics CSV (YouTube Studio export)<input type="file" id="ownCsvFile" accept=".csv" onChange={async e => {
+          const text = await (e.target as HTMLInputElement).files![0].text();
+          const r = await post('/api/import/own-metrics-csv', { text });
+          toast(`Own metrics: ${r.matched_videos}/${r.rows} matched`); load();
+        }} /></label>
+        <p className="muted small">Columns recognised flexibly: title, views, likes, comments, date, url, ctr…</p>
+      </div>
+
+      <div className="panel"><h2>Idea queue &amp; recent reports</h2>
+        {ideas.map((i: any) => <div className="job" key={i.id}><strong>{i.topic}</strong> <Pill s={i.status} />
+          <div className="muted small">score {i.score ?? '—'} · tier {i.report?.tier || ''}</div></div>)}
+        {reports.slice(0, 5).map((r: any) => <p key={r.id} className="muted small">report: {r.topic} ({r.tier})</p>)}
+        {ideas.length === 0 && <EmptyState icon={Sparkles} text="No ideas queued yet — generate a report above." />}
+      </div>
+    </section>
+  );
+}
+
+/* ================= Autopilot ================= */
+function Autopilot({ features, setFeature, refresh }: any) {
+  const [scheds, setScheds] = useState<any[]>([]);
+  const [msg, setMsg] = useState('');
+  const load = useCallback(async () => setScheds(await get('/api/schedules').catch(() => [])), []);
+  useEffect(() => { load(); }, [load]);
+  const T = (key: string, label: string) => (
+    <label className="fl check"><input type="checkbox" checked={features[key] === '1'}
+      onChange={e => setFeature(key, e.target.checked ? '1' : '0')} /> {label}</label>
+  );
+  return (
+    <section>
+      <h1>Autopilot</h1>
+      <p className="muted">Studies, researches, produces and publishes/exports on schedule — within these toggles. Sleeping Macs pause; cycles catch up once.</p>
+      <div className="panel form">
+        <h2>Feature toggles</h2>
+        {T('AUTOPILOT_ENABLED', 'Autopilot scheduler enabled')}
+        {T('AUTO_UPLOAD', 'Auto-upload (when YouTube connected; QC must pass)')}
+        <label className="fl">Visibility after upload
+          <select value={features.VISIBILITY || 'private'} onChange={e => setFeature('VISIBILITY', e.target.value)}>
+            <option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+        <label className="fl">Research depth
+          <select value={features.RESEARCH_TIER || 'auto'} onChange={e => setFeature('RESEARCH_TIER', e.target.value)}>
+            <option value="auto">Auto (best available)</option><option value="heuristic">Local heuristic only</option>
+            <option value="rss-import">RSS + import (no key)</option><option value="api">API deep research</option></select></label>
+        <label className="fl">Brain
+          <select value={features.BRAIN_BOOST || 'auto'} onChange={e => setFeature('BRAIN_BOOST', e.target.value)}>
+            <option value="auto">Local first, cloud boost when key present</option><option value="local">Local only (MLX/template)</option><option value="cloud">Cloud-first free models</option></select></label>
+        {T('STRICT_FREE_MODE', 'STRICT_FREE_MODE — verified-free/local only')}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn primary" onClick={async () => { const r = await post('/api/autopilot/tick'); setMsg(JSON.stringify(r)); toast('Due cycles run'); refresh(); }}><Play size={15} /> Run due cycles now</button>
+          <button className="btn danger" onClick={async () => { if (confirm('Emergency-stop Autopilot?')) { await post('/api/autopilot/emergency-stop'); toast('Autopilot stopped', 'info'); refresh(); } }}><OctagonX size={15} /> Emergency stop</button>
+        </div>
+        {msg && <p className="muted small">{msg}</p>}
+      </div>
+      <div className="panel form">
+        <h2>Schedules</h2>
+        <label className="fl">Cycle kind<select id="schedKind"><option value="research">Research (poll competitors)</option><option value="production">Production (best queued idea)</option><option value="snapshots">Snapshots (learning)</option></select></label>
+        <label className="fl">Interval (hours)<input id="schedHours" type="number" defaultValue={48} min={1} /></label>
+        <button className="btn primary" onClick={async () => {
+          await post('/api/schedules', { kind: (document.getElementById('schedKind') as HTMLSelectElement).value, config: { interval_hours: parseFloat((document.getElementById('schedHours') as HTMLInputElement).value || '48') }, enabled: true });
+          load(); toast('Schedule saved');
+        }}>Save schedule</button>
+        {scheds.map((s: any) => (
+          <div className="job" key={s.id}><strong>{s.kind}</strong> {s.enabled ? '● enabled' : '○ disabled'}
+            <div className="muted small">every {s.config?.interval_hours ?? '?'}h · last run {s.last_run_at ? fmtDate(s.last_run_at) : 'never'}</div></div>
+        ))}
+        {scheds.length === 0 && <EmptyState icon={Bot} text="No schedules — add research/production/snapshot cycles above." />}
+      </div>
+    </section>
+  );
+}
+
+/* ================= Library ================= */
+function Library({ videos, refresh }: any) {
+  const [pubs, setPubs] = useState<Record<string, any>>({});
+  const [detail, setDetail] = useState<any>(null);
+  useEffect(() => {
+    get('/api/publish-records').then((rs: any[]) => {
+      const m: any = {}; rs.forEach(r => { if (!m[r.video_id]) m[r.video_id] = r; }); setPubs(m);
+    }).catch(() => {});
+  }, [videos]);
+  return (
+    <section>
+      <h1>Content Library</h1>
+      <p className="muted">Rendered videos with QC v2, verification, chapters and publish state.</p>
+      {detail && (
+        <div className="panel">
+          <h2>{detail.title || detail.topic}</h2>
+          <p className="muted small">Status {detail.status} · QC {detail.quality_score ?? '—'} · {Math.round(detail.duration_sec || 0)}s · {detail.metadata?.resolution || ''}</p>
+          <h3>QC checks</h3>
+          {(detail.metadata?.qc?.checks || []).map((c: any, i: number) => (
+            <p key={i} className="small">{c.pass ? '✅' : '❌'} {c.name} — {c.detail}</p>
+          ))}
+          <h3>Providers</h3>
+          <pre className="small">{JSON.stringify(detail.metadata?.providers, null, 2)}</pre>
+          <h3>Chapters</h3>
+          {(detail.metadata?.chapters || []).map((c: any, i: number) => <p key={i} className="small">{c.start_sec}s — {c.title}</p>)}
+          <button className="btn small" onClick={() => setDetail(null)}>Close detail</button>
+        </div>
+      )}
+      <div className="video-grid">
+        {videos.map((v: any) => (
+          <div className="video-card" key={v.id}>
+            {v.thumbnail_path && <img src={`/media/${v.id}/thumbnail.png`} alt="" />}
+            {(v.metadata?.thumbnails?.length > 1) && (
+              <div className="thumbs">{v.metadata.thumbnails.slice(1).map((t: string, i: number) => <img key={i} src={`/media/${v.id}/thumbnail.png`} alt="" />)}</div>
+            )}
+            <h3 style={{ marginTop: 12 }}>{v.title || v.topic}</h3>
+            <div className="muted small">{v.status}{v.quality_score != null ? ` · QC ${v.quality_score}` : ''}{v.duration_sec ? ` · ${Math.round(v.duration_sec)}s` : ''}</div>
+            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider})</div>}
+            {v.path && <video controls preload="metadata" src={`/media/${v.id}/final.mp4`} />}
+            <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+              <button className="btn small" onClick={() => setDetail(v)}>Detail &amp; QC</button>
+              {v.path && <button className="btn small primary" onClick={async () => { const r = await post(`/api/publish/${v.id}`); toast(`Publish: ${r.status}`); refresh(); }}>Publish / export</button>}
+            </div>
+          </div>
+        ))}
+      </div>
+      {videos.length === 0 && <EmptyState icon={Film} text="No videos yet — produce one in AI Studio." />}
+    </section>
+  );
+}
+
+/* ================= Analytics ================= */
+function Analytics() {
+  const [data, setData] = useState<any>({ insights: [], videos: [] });
+  useEffect(() => { get('/api/analytics').then(setData).catch(() => {}); }, []);
+  const series = (data.videos || []).map((v: any) => v.latest_views || 0);
+  return (
+    <section>
+      <h1>Analytics — auto-study</h1>
+      <p className="muted">Baselines and hypotheses from observed data only (imported CSV or API). No data → the engine says so.</p>
+      <div className="panel"><h2>Views across catalog</h2><Sparkline points={series} /></div>
+      <div className="panel"><h2>Insights</h2>
+        {(data.insights || []).map((x: string, i: number) => <p key={i}>▸ {x}</p>)}
+      </div>
+      <div className="panel"><h2>Per-video</h2>
+        <div className="tablewrap"><table><thead><tr><th>Video</th><th>Status</th><th>Views</th><th>CTR %</th><th>Avg view (s)</th><th>QC</th><th>Snapshots</th></tr></thead>
+          <tbody>{(data.videos || []).map((v: any) => (
+            <tr key={v.video_id}><td>{v.title}</td><td>{v.status}</td><td>{v.latest_views ?? '—'}</td><td>{v.latest_ctr_percent ?? '—'}</td><td>{v.latest_avg_view_duration_sec ?? '—'}</td><td>{v.quality_score ?? '—'}</td><td>{v.snapshots}</td></tr>
+          ))}</tbody></table></div>
+        {(data.videos || []).length === 0 && <EmptyState icon={BarChart3} text="No videos analysed yet." />}
+      </div>
+    </section>
+  );
+}
+
+/* ================= Strategy ================= */
+function Strategy({ channelId }: any) {
+  const [exps, setExps] = useState<any[]>([]);
+  const load = useCallback(async () => setExps(await get('/api/experiments').catch(() => [])), []);
+  useEffect(() => { load(); }, [load]);
+  return (
+    <section>
+      <h1>Strategy &amp; Learning</h1>
+      <p className="muted">Controlled experiments — one variable at a time. Niche changes need 30–90 days of evidence and your approval (enforced for locked channels).</p>
+      <form className="panel form" onSubmit={async e => {
+        e.preventDefault();
+        const f = new FormData(e.currentTarget as HTMLFormElement);
+        await post('/api/experiments', { hypothesis: f.get('hypothesis'), changed_variable: f.get('changed'), expected: f.get('expected'), channel_id: channelId || null });
+        toast('Experiment recorded'); (e.currentTarget as HTMLFormElement).reset(); load();
+      }}>
+        <label className="fl">Hypothesis<input name="hypothesis" required placeholder="Shorter intros improve retention" /></label>
+        <label className="fl">Changed variable<input name="changed" placeholder="intro length" /></label>
+        <label className="fl">Expected result<input name="expected" placeholder="+10% avg view duration" /></label>
+        <button className="btn primary" type="submit"><Save size={15} /> Record experiment</button>
+      </form>
+      {exps.map((x: any) => (
+        <div className="job" key={x.id}>
+          <strong>{x.hypothesis}</strong>
+          <div className="muted small">variable: {x.changed_variable || '—'} · expected: {x.expected || '—'}<br />observed: {x.observed || 'pending'} · decision: {x.decision || '—'}</div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+            <input id={`obs-${x.id}`} placeholder="Observed result…" style={{ flex: 1 }} />
+            <input id={`dec-${x.id}`} placeholder="Decision (keep/revert/retest)" style={{ flex: 1 }} />
+            <button className="btn small" onClick={async () => { await post(`/api/experiments/${x.id}/update`, { observed: (document.getElementById(`obs-${x.id}`) as HTMLInputElement).value, decision: (document.getElementById(`dec-${x.id}`) as HTMLInputElement).value }); toast('Experiment updated'); load(); }}>Save</button>
+          </div>
+        </div>
+      ))}
+      {exps.length === 0 && <EmptyState icon={BarChart3} text="No experiments yet — record your first hypothesis above." />}
+    </section>
+  );
+}
+
+/* ================= Models ================= */
+function Models() {
+  const [models, setModels] = useState<any[]>([]);
+  const [bench, setBench] = useState<any>({});
+  const [tiers, setTiers] = useState<any>(null);
+  const [dls, setDls] = useState<any[]>([]);
+  const load = useCallback(async () => {
+    setModels(await get('/api/models').catch(() => []));
+    setBench(await get('/api/benchmarks').catch(() => ({})));
+    setTiers(await get('/api/tiers').catch(() => null));
+    setDls(await get('/api/downloads').catch(() => []));
+  }, []);
+  useEffect(() => { load(); const iv = setInterval(load, 6000); return () => clearInterval(iv); }, [load]);
+  const benchRows = Object.values(bench);
+  const maxSec = Math.max(1, ...benchRows.map((b: any) => Math.min(120, (b.metrics?.sec_per_image_1024x576 || b.metrics?.gen128_sec || b.metrics?.sec || 1))));
+  return (
+    <section>
+      <h1>Models &amp; Hardware</h1>
+      <p className="muted">Registry with licences and RAM budgets. Auto-selection uses on-device benchmarks.</p>
+      <div className="panel"><div className="tablewrap"><table><thead><tr><th>Kind</th><th>Model</th><th>Provider</th><th>RAM</th><th>Licence</th></tr></thead>
+        <tbody>{models.map((m: any) => <tr key={m.id}><td>{m.kind}</td><td>{m.id}</td><td>{m.provider}</td><td>{m.ram_gb} GB</td><td>{m.license}</td></tr>)}</tbody></table></div></div>
+      <div className="panel">
+        <h2>On-device benchmarks (this Mac)</h2>
+        <button className="btn primary" onClick={async () => { await post('/api/benchmarks/run', { kind: 'llm' }); toast('Benchmark started in background'); }}>Benchmark LLM</button>{' '}
+        <button className="btn" onClick={() => load()}><RefreshCw size={14} /> Refresh</button>
+        <div className="tablewrap" style={{ marginTop: 12 }}><table><thead><tr><th>Model</th><th>Status</th><th>Measured</th></tr></thead>
+          <tbody>{benchRows.map((b: any) => (
+            <tr key={b.model_id}><td>{b.model_id}</td><td>{b.ok ? '✅ pass' : '⚠️ not selected'}</td>
+              <td><div style={{ maxWidth: 320 }}><Progress value={Math.min(100, ((b.metrics?.sec_per_image_1024x576 || b.metrics?.gen128_sec || b.metrics?.sec || 1) / maxSec) * 100)} /></div>
+                <span className="muted small">{JSON.stringify(b.metrics).slice(0, 160)}</span></td></tr>
+          ))}</tbody></table></div>
+        {benchRows.length === 0 && <p className="muted">No benchmarks yet — run <code>studio benchmark</code>.</p>}
+      </div>
+      {tiers && (
+        <div className="panel"><h2>Tier plan for this Mac ({tiers.detected_tier}, {tiers.ram_gb} GB)</h2>
+          {tiers.plans.map((p: any) => <p key={p.tier} className="small"><strong>{p.label}</strong> — ≈{p.total_gb} GB · {p.models.map((m: any) => m.id).join(', ')}</p>)}
+          {dls.map((j: any) => <div key={j.id}><div className="muted small">{j.model_id}: {j.status} {j.downloaded_gb}/{j.size_gb} GB</div><Progress value={j.size_gb ? (j.downloaded_gb / j.size_gb) * 100 : 0} /></div>)}
+        </div>
+      )}
+      <div className="panel"><h2>OpenRouter free models (live)</h2>
+        <button className="btn primary" onClick={async () => {
+          try {
+            const ms = await get('/api/openrouter/free-models');
+            toast(ms.length ? `${ms.length} free models available` : 'No free models right now', ms.length ? 'ok' : 'info');
+            setModels(prev => [...prev, ...ms.slice(0, 3).map((m: any) => ({ id: m.id, kind: 'llm', provider: 'openrouter', ram_gb: 0, license: 'per-model' }))]);
+          } catch (e: any) { toast('Catalogue unavailable: ' + e.message, 'err'); }
+        }}>Refresh free catalogue</button>
+        <p className="muted small" style={{ marginTop: 8 }}>Only provably-free models (prompt = completion = 0) are eligible under STRICT_FREE_MODE.</p>
+      </div>
+    </section>
+  );
+}
+
+/* ================= Health ================= */
+function Health({ go, onRetry }: any) {
+  const [h, setH] = useState<any>(null);
+  const [jobs, setJobs] = useState<any[]>([]);
+  useEffect(() => { get('/api/health/full').then(setH).catch(() => {}); get('/api/jobs').then(setJobs).catch(() => {}); }, []);
+  if (!h) return <section><h1>System Health</h1><div className="skeleton" style={{ height: 120 }} /></section>;
+  return (
+    <section>
+      <h1>System Health</h1>
+      <p className="muted">Backend, disk, models, quotas, failed jobs — diagnosed locally.</p>
+      <div className="cards">
+        {[['Chip', h.hardware.chip], ['Tier', h.hardware.tier], ['Data size', `${h.data_size_gb} GB`],
+          ['Free disk', `${h.free_disk_gb} GB`], ['Videos', h.counts.videos], ['Failed jobs', h.counts.failed_jobs]].map(([k, v]) => (
+          <div className="card" key={k}><div className="k">{k}</div><div className="v" style={{ fontSize: 19 }}>{v}</div></div>
+        ))}
+      </div>
+      <div className="panel"><h2>Recent failures</h2>
+        {jobs.filter((j: any) => j.state === 'failed').map((j: any) => <JobRow key={j.id} j={j} onRetry={onRetry} />)}
+        {jobs.every((j: any) => j.state !== 'failed') && <p className="muted">No failed jobs. 🎉</p>}
+      </div>
+      <div className="panel">
+        <button className="btn primary" onClick={async () => {
+          const full = await get('/api/health/full');
+          const blob = new Blob([JSON.stringify(full, null, 2)], { type: 'application/json' });
+          const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'studio-diagnostics.json'; a.click();
+        }}><Download size={15} /> Download diagnostics (JSON)</button>{' '}
+        <button className="btn" onClick={() => go('models')}><Gauge size={15} /> Open benchmarks</button>
+      </div>
+    </section>
+  );
+}
+
+/* ================= Settings ================= */
+function Settings({ channels, channelId, features, setFeature, refresh }: any) {
+  const ch = channels.find((c: any) => c.id === channelId) || channels[0];
+  const [ytStatus, setYtStatus] = useState('');
+  useEffect(() => { get('/api/youtube/status').then(s => setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.')).catch(() => {}); }, []);
+  const theme = localStorage.getItem('studio-theme') || 'deep-dark';
+  return (
+    <section>
+      <h1>Settings</h1>
+      <form className="panel form" key={ch?.id} onSubmit={async e => {
+        e.preventDefault();
+        if (!ch) return;
+        const f = new FormData(e.currentTarget as HTMLFormElement);
+        await patch(`/api/channels/${ch.id}`, { name: f.get('name'), niche: f.get('niche'), language: f.get('language'),
+          brand: { visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette') } });
+        toast('Channel saved'); refresh();
+      }}>
+        <h2>Channel identity</h2>
+        <label className="fl">Channel name<input name="name" defaultValue={ch?.name || ''} /></label>
+        <label className="fl">Niche<input name="niche" defaultValue={ch?.niche || ''} /></label>
+        <label className="fl">Language<input name="language" defaultValue={ch?.language || 'en'} /></label>
+        <label className="fl">Visual style bible<input name="visual_style" defaultValue={ch?.brand_json?.visual_style || ''} /></label>
+        <label className="fl">Voice<input name="voice" defaultValue={ch?.brand_json?.voice || ''} /></label>
+        <label className="fl">Palette<input name="palette" defaultValue={ch?.brand_json?.palette || ''} /></label>
+        <label className="fl check"><input type="checkbox" defaultChecked={!!ch?.locked}
+          onChange={async e => { if (ch) { await patch(`/api/channels/${ch.id}`, { locked: e.target.checked }); toast(e.target.checked ? 'Niche locked' : 'Niche unlocked', 'info'); refresh(); } }} /> Lock niche (Autopilot rejects off-niche topics)</label>
+        <button className="btn primary" type="submit"><Save size={15} /> Save channel</button>
+      </form>
+
+      <div className="panel form">
+        <h2>Add channel</h2>
+        <label className="fl">New channel name<input id="newChName" placeholder="Second channel" /></label>
+        <label className="fl">New channel niche<input id="newChNiche" placeholder="cooking explained" /></label>
+        <button className="btn" type="button" onClick={async () => {
+          const ch2 = await post('/api/channels', { name: (document.getElementById('newChName') as HTMLInputElement).value || 'New channel', niche: (document.getElementById('newChNiche') as HTMLInputElement).value || '', language: 'en' });
+          localStorage.setItem('studio-channel', ch2.id); toast('Channel added & selected'); refresh();
+        }}>+ Add channel</button>
+      </div>
+
+      <div className="panel form">
+        <h2>Appearance &amp; safety</h2>
+        <label className="fl">Theme<select defaultValue={theme} onChange={e => { localStorage.setItem('studio-theme', e.target.value); document.documentElement.dataset.theme = e.target.value; }}>
+          <option value="deep-dark">Deep Dark</option><option value="clean-light">Clean Light</option></select></label>
+        <label className="fl check"><input type="checkbox" checked={!!features.STRICT_FREE_MODE} onChange={e => setFeature('STRICT_FREE_MODE', e.target.checked ? '1' : '0')} /> STRICT_FREE_MODE — verified-free/local only</label>
+        <label className="fl check"><input type="checkbox" checked={features.DEV_TOKEN_FILE === '1'} onChange={e => setFeature('DEV_TOKEN_FILE', e.target.checked ? '1' : '0')} /> Allow dev token file fallback (0600) if Keychain unavailable</label>
+      </div>
+
+      <div className="panel form">
+        <h2>YouTube connection (optional)</h2>
+        <p className="muted small">Google Cloud → enable YouTube Data API v3 + Analytics → Desktop OAuth client → paste here. Secret goes to Keychain, never the repo.</p>
+        <label className="fl">Google Client ID<input id="ytClientId" placeholder="xxxx.apps.googleusercontent.com" /></label>
+        <label className="fl">Google Client Secret<input id="ytClientSecret" type="password" placeholder="••••••••" /></label>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <button className="btn primary" type="button" onClick={async () => {
+            try {
+              const r = await post('/api/youtube/auth-url', { client_id: (document.getElementById('ytClientId') as HTMLInputElement).value || null, client_secret: (document.getElementById('ytClientSecret') as HTMLInputElement).value || null });
+              window.open(r.auth_url, '_blank'); toast('Consent opened — approve, then paste the code below', 'info');
+            } catch (e: any) { toast(e.message, 'err'); }
+          }}>1 · Get consent URL</button>
+        </div>
+        <label className="fl">2 · Redirect code<input id="ytCode" placeholder="code from browser redirect" /></label>
+        <button className="btn" type="button" onClick={async () => {
+          try { const r = await post('/api/youtube/exchange', { code: (document.getElementById('ytCode') as HTMLInputElement).value }); toast(r.connected ? '✅ YouTube connected' : 'No refresh token — retry consent', r.connected ? 'ok' : 'err'); }
+          catch (e: any) { toast(e.message, 'err'); }
+        }}>3 · Finish connecting</button>
+        <p className="muted small">{ytStatus}</p>
+      </div>
+
+      <div className="panel form">
+        <h2>OpenRouter brain boost (optional)</h2>
+        <p className="muted small">Set <code>STUDIO_OPENROUTER_KEY</code> in your shell env. Free models (e.g. Gemma 4 31B free) are fetched live and used per the Brain toggle; MLX remains default + fallback.</p>
+      </div>
+    </section>
+  );
+}
