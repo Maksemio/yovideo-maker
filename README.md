@@ -1,4 +1,6 @@
-# Autonomous YouTube Studio
+# YoVideo Maker
+
+**Autonomous YouTube Studio** — a free, local-first AI YouTube production studio for Apple Silicon.
 
 A **free, local-first** AI YouTube production studio for Apple Silicon. It runs the
 whole cycle on your Mac — research scoring → script → storyboard → visuals →

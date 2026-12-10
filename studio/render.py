@@ -110,43 +110,75 @@ def caption_chunks(scene: dict) -> list[dict]:
     return chunks
 
 
-def _wrap(text: str, width: int = 44, max_lines: int = 2) -> list[str]:
+def _wrap_px(text: str, font, max_w: int, draw) -> list[str]:
+    """Pixel-measured wrap (old char-count wrap overflowed for wide glyphs)."""
     words, lines, cur = text.split(), [], ""
     for w in words:
-        if len(cur) + len(w) + 1 > width and cur:
+        trial = f"{cur} {w}".strip()
+        if draw.textlength(trial, font=font) > max_w and cur:
             lines.append(cur); cur = w
         else:
-            cur = f"{cur} {w}".strip()
+            cur = trial
     if cur:
         lines.append(cur)
-    return lines[:max_lines]
+    return lines
 
 
-def caption_png(text: str, out_path: Path, width: int, height: int) -> Path:
-    """Transparent caption card: pill box behind text only, bottom safe area."""
-    from PIL import Image, ImageDraw, ImageFont
+CAPTION_PRESETS = {
+    "minimal": {"pill": False, "stroke": 2, "uppercase": False, "highlight_last": False},
+    "pop": {"pill": True, "stroke": 0, "uppercase": True, "highlight_last": True},
+    "classic": {"pill": True, "stroke": 0, "uppercase": False, "highlight_last": False},
+    "lower_third": {"pill": True, "stroke": 0, "uppercase": False, "highlight_last": False},
+}
+
+
+def caption_png(text: str, out_path: Path, width: int, height: int, style: dict | None = None) -> Path:
+    """Transparent caption card rendered at full frame size with a real font.
+    Fixes vs v1: bundled Inter Bold, pixel wrap, resolution-scaled padding,
+    text stroke, no silent tiny-font fallback. Style keys: preset, mode
+    handled by caller, font_size (px, optional), position (bottom|center),
+    uppercase, highlight (bool)."""
+    from PIL import Image, ImageDraw
+    from .fonts import caption_font
+    style = dict(style or {})
+    preset_name = style.pop("preset", "classic")
+    merged = {**CAPTION_PRESETS.get(preset_name, CAPTION_PRESETS["classic"]), **style}
+    if merged.get("uppercase"):
+        text = text.upper()
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    lines = _wrap(text)
-    try:
-        font = ImageFont.load_default(size=max(26, width // 34))
-    except Exception:
-        font = ImageFont.load_default()
-    line_h = int(width // 21)
+    fsize = int(merged.get("font_size") or max(24, height // 20))
+    font = caption_font(fsize)
+    line_h = int(fsize * 1.25)
+    max_w = int(width * 0.84)
+    lines = _wrap_px(text, font, max_w, draw) or [text]
+    pad_x, pad_y = max(12, width // 64), max(8, fsize // 3)
+    radius = max(8, width // 96)
     texts_w = []
     for ln in lines:
         bb = draw.textbbox((0, 0), ln, font=font)
         texts_w.append(bb[2] - bb[0])
-    box_w = min(width - 80, max(texts_w) + 44) if texts_w else 200
-    box_h = line_h * len(lines) + 26
-    x0 = (width - box_w) // 2
-    y0 = height - box_h - int(height * 0.055)
-    draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=18, fill=(0, 0, 0, 170))
-    y = y0 + 13
-    for ln in lines:
+    box_w = min(width - 2 * pad_x, (max(texts_w) if texts_w else 0) + pad_x * 2)
+    box_h = line_h * len(lines) + pad_y * 2 - (line_h - fsize)
+    bottom = int(height * 0.08)
+    y0 = (height - box_h) // 2 if merged.get("position") == "center" else height - box_h - bottom
+    lower = preset_name == "lower_third"
+    x0 = width // 20 if lower else (width - box_w) // 2
+    if merged.get("pill", True):
+        draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=radius, fill=(0, 0, 0, 185))
+    stroke = int(merged.get("stroke") or 0)
+    y = y0 + pad_y
+    for li, ln in enumerate(lines):
         bb = draw.textbbox((0, 0), ln, font=font)
         tw = bb[2] - bb[0]
-        draw.text((x0 + (box_w - tw) // 2, y), ln, fill=(255, 255, 255), font=font)
+        tx = x0 + pad_x if lower else x0 + (box_w - tw) // 2
+        if merged.get("highlight_last") and li == len(lines) - 1 and " " in ln:
+            head, last = ln.rsplit(" ", 1)
+            draw.text((tx, y), head + " ", fill=(255, 255, 255), font=font, stroke_width=stroke, stroke_fill=(0, 0, 0))
+            hw = draw.textlength(head + " ", font=font)
+            draw.text((tx + hw, y), last, fill=(255, 184, 64), font=font, stroke_width=stroke, stroke_fill=(0, 0, 0))
+        else:
+            draw.text((tx, y), ln, fill=(255, 255, 255), font=font, stroke_width=stroke, stroke_fill=(0, 0, 0))
         y += line_h
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path)
@@ -154,58 +186,100 @@ def caption_png(text: str, out_path: Path, width: int, height: int) -> Path:
 
 
 def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int = 720) -> Path:
+    def esc(t: str) -> str:
+        return t.replace("\\", "\\\\").replace("{", r"\{").replace("}", r"\}")
     lines = [
         "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {width}", f"PlayResY: {height}", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
         " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow,"
         " Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,Arial,{max(28, width // 30)},&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,36,1",
+        f"Style: Default,Inter,{max(28, height // 20)},&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,36,1",
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     for sc in scenes:
         for ch in caption_chunks(sc):
             start = sc.get("start", 0) + ch["start"]
-            lines.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(start + ch['duration'])},Default,,0,0,0,,{ch['text']}")
+            lines.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(start + ch['duration'])},Default,,0,0,0,,{esc(ch['text'])}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     return out_path
 
 
 # ------------------------------------------------------------------ music -
-def generate_music_bed(duration_sec: float, out_path: Path, seed_text: str = "studio") -> Path:
-    """Original generated ambient pad (our own synthesis — no licensing risk).
-    Slow Am-F-C-G sine/harmonic pad with gentle envelope. Provenance: generated."""
-    import math, wave
+# Original procedural music engine v2: many progressions/moods/layers seeded
+# per video, so no two videos share a bed. All synthesis is ours (no licence
+# risk, monetization-safe). Imported user tracks are handled by the caller.
+_MUSIC_MOODS = {
+    "calm": {"chord_dur": 4.0, "layers": ("pad",), "gain": 0.15,
+             "progressions": [[[220, 261.63, 329.63], [174.61, 220, 261.63], [130.81, 164.81, 196], [196, 246.94, 293.66]],
+                              [[261.63, 329.63, 392], [220, 261.63, 329.63], [174.61, 220, 261.63], [196, 246.94, 293.66]]]},
+    "upbeat": {"chord_dur": 2.0, "layers": ("pad", "arp", "bass"), "gain": 0.17,
+               "progressions": [[[261.63, 329.63, 392], [196, 246.94, 293.66], [220, 261.63, 329.63], [174.61, 220, 261.63]],
+                                [[220, 261.63, 329.63], [174.61, 220, 261.63], [261.63, 329.63, 392], [196, 246.94, 293.66]]]},
+    "cinematic": {"chord_dur": 5.0, "layers": ("pad", "bass"), "gain": 0.16,
+                  "progressions": [[[146.83, 220, 293.66], [164.81, 246.94, 329.63], [130.81, 196, 261.63], [110, 164.81, 220]]]},
+    "corporate": {"chord_dur": 2.5, "layers": ("pad", "arp"), "gain": 0.15,
+                  "progressions": [[[261.63, 329.63, 392], [220, 261.63, 329.63], [174.61, 220, 261.63], [196, 246.94, 293.66]]]},
+    "lofi": {"chord_dur": 3.0, "layers": ("pad", "arp"), "gain": 0.14,
+             "progressions": [[[196, 246.94, 293.66], [220, 261.63, 329.63], [174.61, 220, 261.63], [164.81, 207.65, 246.94]]]},
+}
+MUSIC_MOODS = tuple(_MUSIC_MOODS.keys())
+
+
+def generate_music_bed(duration_sec: float, out_path: Path, seed_text: str = "studio",
+                       mood: str = "calm") -> Path:
+    """Procedural music v2: mood × progression × seeded layers (pad/arp/bass).
+    Deterministic per seed; different seeds/moods produce audibly different beds."""
+    import math, random, wave
     sr = 48000
     n = int(sr * max(1.0, duration_sec))
-    seed = int.from_bytes(hashlib.sha256(seed_text.encode()).digest()[:4], "little")
-    rng = __import__("random").Random(seed)
-    chords = [[220.0, 261.63, 329.63], [174.61, 220.0, 261.63], [130.81, 164.81, 196.0], [196.0, 246.94, 293.66]]
-    chord_dur = 4.0
-    out = bytearray()
-    # precompute per-chord waveforms with smooth crossfade
-    frames = []
+    seed = int.from_bytes(hashlib.sha256(f"{mood}:{seed_text}".encode()).digest()[:8], "little")
+    rng = random.Random(seed)
+    cfg = _MUSIC_MOODS.get(mood, _MUSIC_MOODS["calm"])
+    prog = cfg["progressions"][seed % len(cfg["progressions"])]
+    rotation = seed % len(prog)
+    transpose = 2 ** (rng.choice([-2, -1, 0, 0, 1, 2]) / 12)
+    chord_dur = cfg["chord_dur"] * rng.choice([0.9, 1.0, 1.0, 1.1])
+    frames = [0.0] * n
+
+    def add_tone(start_s, dur_s, freq, amp, harmonics=(1.0,)):
+        s0 = int(start_s * sr); m = int(dur_s * sr)
+        for i in range(max(0, m)):
+            idx = s0 + i
+            if idx >= n:
+                break
+            t = i / sr
+            env = min(1.0, i / (sr * 0.25)) * min(1.0, (m - i) / (sr * 0.25))
+            v = 0.0
+            for hi, ha in enumerate(harmonics):
+                v += math.sin(2 * math.pi * freq * (hi + 1) * t) * ha
+            frames[idx] += v * amp * env
+
     total_chords = int(duration_sec / chord_dur) + 2
     for ci in range(total_chords):
-        freqs = chords[(ci + seed) % len(chords)]
-        m = int(sr * chord_dur)
-        buf = [0.0] * m
-        for f in freqs:
-            for i in range(m):
-                t = i / sr
-                env = min(1.0, i / (sr * 0.8)) * min(1.0, (m - i) / (sr * 0.8))
-                buf[i] += (math.sin(2 * math.pi * f * t) * 0.6 + math.sin(2 * math.pi * f * 2 * t) * 0.15) * env
-        frames.extend(buf)
-    frames = frames[:n]
+        base = ci * chord_dur
+        freqs = [f * transpose for f in prog[(ci + rotation) % len(prog)]]
+        if "pad" in cfg["layers"]:
+            for f in freqs:
+                add_tone(base, chord_dur, f, 0.20, (0.6, 0.15))
+        if "bass" in cfg["layers"]:
+            add_tone(base, chord_dur, freqs[0] / 2, 0.22, (0.8, 0.2))
+        if "arp" in cfg["layers"]:
+            step = chord_dur / 8
+            for k in range(8):
+                f = freqs[rng.randrange(len(freqs))] * (2 if rng.random() < 0.3 else 1)
+                add_tone(base + k * step, step * 0.9, f, 0.10, (1.0, 0.15))
     peak = max(1e-6, max(abs(x) for x in frames))
-    gain = 0.16 / peak
+    gain = cfg["gain"] / peak
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(out_path), "wb") as wf:
         wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+        buf = bytearray()
         for x in frames:
             v = int(max(-1.0, min(1.0, x * gain)) * 32767)
-            wf.writeframes(v.to_bytes(2, "little", signed=True))
+            buf += v.to_bytes(2, "little", signed=True)
+        wf.writeframes(bytes(buf))
     return out_path
 
 
@@ -249,15 +323,33 @@ def _probe_duration(path: Path, ffprobe: str | None) -> float | None:
         return None
 
 
+def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, caption_mode: str) -> str:
+    """Content hash for segment cache: image identity + captions + style.
+    (Old key was index+duration only — regenerated images/captions were
+    silently ignored because stale segments were reused.)"""
+    p = Path(sc["image"])
+    try:
+        st = p.stat()
+        ident = f"{p.resolve()}:{st.st_size}:{int(st.st_mtime)}"
+    except Exception:
+        ident = str(p)
+    payload = "|".join([ident, sc.get("motion", ""), f"{sc['duration']:.2f}",
+                        caption_mode, repr(sorted((style or {}).items())),
+                        ";".join(c["text"] for c in chunks)])
+    return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
 def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path,
-                    width: int, height: int, total_scenes: int) -> Path:
-    seg = workdir / f"seg_{idx:04d}.mp4"
+                    width: int, height: int, total_scenes: int,
+                    caption_mode: str = "burned", caption_style: dict | None = None) -> Path:
+    chunks = caption_chunks(sc) if caption_mode in ("burned", "both") else []
+    key = _segment_key(idx, sc, chunks, caption_style, caption_mode)
+    seg = workdir / f"seg_{idx:04d}_{key}.mp4"
     ffprobe = shutil.which("ffprobe")
     got = _probe_duration(seg, ffprobe)
     if got is not None and abs(got - float(sc["duration"])) < 0.6 and seg.stat().st_size > 10_000:
-        return seg  # resumable: segment already rendered
+        return seg  # resumable AND content-identical
     frames = max(1, int(round(sc["duration"] * 30)))
-    chunks = caption_chunks(sc)
     _sw = _sh = 0
     try:
         from PIL import Image as _PI
@@ -267,7 +359,7 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
         pass
     cmd = [ffmpeg, "-y", "-v", "error", "-loop", "1", "-framerate", "30", "-i", str(sc["image"])]
     for ci, ch in enumerate(chunks):
-        cp = caption_png(ch["text"], workdir / f"cap_{idx:04d}_{ci:02d}.png", width, height)
+        cp = caption_png(ch["text"], workdir / f"cap_{idx:04d}_{ci:02d}.png", width, height, caption_style)
         cmd += ["-loop", "1", "-framerate", "30", "-i", str(cp)]
     filt = _scene_filter(sc.get("motion", "slow_zoom_in"), frames, width, height, _sw, _sh)
     label = "v0"
@@ -293,17 +385,34 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
 
 def render_video(scenes: list[dict], workdir: Path, out_path: Path,
                  width: int = 1280, height: int = 720, chapters: list[dict] | None = None,
-                 music: bool = True, seed_text: str = "studio") -> Path:
+                 music=True, seed_text: str = "studio", mood: str = "calm",
+                 caption_mode: str = "burned", caption_style: dict | None = None,
+                 on_progress=None) -> Path:
+    """music: True/'generated' -> procedural bed in `mood`; Path -> imported
+    track looped; False/'off' -> narration only.
+    caption_mode: burned (default) | soft | both | off."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found on PATH. Install: brew install ffmpeg")
     encoder = detect_encoder(ffmpeg)
     workdir.mkdir(parents=True, exist_ok=True)
     workers = int(os.environ.get("STUDIO_RENDER_WORKERS", "2"))
+    done_count = {"n": 0}
+    import threading as _th
+    _lock = _th.Lock()
 
     def _one(args):
         idx, sc = args
-        return _encode_segment(ffmpeg, encoder, idx, sc, workdir, width, height, len(scenes))
+        p = _encode_segment(ffmpeg, encoder, idx, sc, workdir, width, height, len(scenes),
+                            caption_mode, caption_style)
+        with _lock:
+            done_count["n"] += 1
+            if on_progress:
+                try:
+                    on_progress(done_count["n"], len(scenes))
+                except Exception:
+                    pass
+        return p
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
         seg_paths = list(ex.map(_one, list(enumerate(scenes))))
@@ -323,8 +432,15 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
     n = len(scenes)
     concat_f = "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1,aresample=48000[aout]"
     base = [ffmpeg, "-y", "-v", "error"] + audio_inputs
-    if music:
-        bed = generate_music_bed(total_dur, workdir / "_music.wav", seed_text)
+    music_on = music is True or (isinstance(music, str) and music not in ("off", "")) or isinstance(music, Path)
+    if music_on:
+        if isinstance(music, Path) and music.exists():
+            bed = music
+            bed_input_args = ["-stream_loop", "-1", "-i", str(bed)]
+        else:
+            bed = generate_music_bed(total_dur, workdir / "_music.wav", seed_text,
+                                     mood if isinstance(music, str) and music != "generated" else mood)
+            bed_input_args = ["-i", str(bed)]
         sting = generate_sting(workdir / "_sting.wav")
         chap_starts = [c["start_sec"] for c in (chapters or []) if c.get("start_sec", 0) > 0.5]
         filt = concat_f + ";[aout]asplit[n1][n2]"
@@ -340,7 +456,7 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
             labels.append(f"[s{si}]")
             inputs.append(str(sting))
         filt += ";" + "".join(labels) + f"amix=inputs={len(labels)}:weights='1 0.4" + (" 0.25" * len(chap_starts[:12])) + "':normalize=0,loudnorm=I=-14:TP=-1:LRA=11[a]"
-        cmd = base + ["-i", inputs[0]] + sum([["-i", p] for p in inputs[1:]], []) + \
+        cmd = base + bed_input_args + sum([["-i", p] for p in inputs[1:]], []) + \
               ["-filter_complex", filt, "-map", "[a]", "-ar", "48000", str(narr)]
     else:
         cmd = base + ["-filter_complex", concat_f + ",loudnorm=I=-14:TP=-1:LRA=11[a]",
@@ -349,10 +465,19 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
 
     ass = write_ass(scenes, workdir / "subs.ass", width, height)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Copy subs.ass next to the video for download/reuse
+    try:
+        (out_path.parent / "subs.ass").write_bytes(ass.read_bytes())
+    except Exception:
+        pass
+    sub_args = []
+    if caption_mode in ("soft", "both"):
+        sub_args = ["-map", "2:0", "-c:s", "mov_text",
+                    "-disposition:s:0", "default" if caption_mode == "soft" else "none"]
     _run([ffmpeg, "-y", "-v", "error", "-i", str(joined_v), "-i", str(narr), "-i", str(ass),
-          "-map", "0:v", "-map", "1:a", "-map", "2:0",
+          "-map", "0:v", "-map", "1:a", *sub_args,
           "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-          "-c:s", "mov_text", "-metadata", f"encoder={encoder}", str(out_path)], cwd=workdir)
+          "-metadata", f"encoder={encoder}", str(out_path)], cwd=workdir)
     return out_path
 
 
@@ -394,10 +519,8 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
     img = Image.alpha_composite(img.convert("RGBA"), scrim).convert("RGB")
     d = ImageDraw.Draw(img)
     kw = key_words(title)
-    try:
-        font = ImageFont.load_default(size=max(44, width // 13))
-    except Exception:
-        font = ImageFont.load_default()
+    from .fonts import caption_font
+    font = caption_font(max(44, width // 13))
     # accent bar
     d.rectangle([50, height - 190, 50 + width // 9, height - 176], fill=(255, 184, 64))
     # wrap key text to 2 lines

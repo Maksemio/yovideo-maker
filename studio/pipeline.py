@@ -78,7 +78,8 @@ def _avg_hash(image_path: Path) -> str | None:
 
 
 def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
-             images: list[str] | None = None, tts_used: str = "", target_width: int = 1280) -> dict:
+             images: list[str] | None = None, tts_used: str = "", target_width: int = 1280,
+             target_minutes: float | None = None) -> dict:
     """QC v2 — gating checks. A silent, black, caption-truncated, or
     loudness-wrong video FAILS (previously 5 shallow checks passed all)."""
     checks = []
@@ -91,6 +92,10 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
                    "detail": str(stats.get("decode_ok"))})
     checks.append({"name": "has_audio", "pass": bool(info.get("has_audio")), "detail": str(info.get("has_audio"))})
     checks.append({"name": "duration_positive", "pass": dur > 0, "detail": f"{dur}s"})
+    if target_minutes:
+        exp = target_minutes * 60
+        checks.append({"name": "duration_vs_target", "pass": dur >= exp * 0.45,
+                       "detail": f"actual {round(dur)}s vs target ~{round(exp)}s"})
     checks.append({"name": "resolution_ok", "pass": (info.get("width") or 0) >= int(target_width * 0.9),
                    "detail": f"{info.get('width')}x{info.get('height')} (target {target_width}w)"})
     checks.append({"name": "scenes_present", "pass": expected_scenes > 0, "detail": f"{expected_scenes} scenes"})
@@ -204,9 +209,31 @@ class ProductionPipeline:
         self.data_dir = Path(data_dir)
 
     def _ckpt(self, job: dict, **kw):
+        import time as _t
         cp = dict(job.get("checkpoint") or {})
+        # cancellation: emergency stop / cancel endpoint sets state=cancelled in DB
+        try:
+            cur = self.store.get_job(job["id"])
+            if cur and cur.get("state") == "cancelled":
+                raise InterruptedError("cancelled by user")
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+        new_stage = kw.get("stage")
+        if new_stage and new_stage != cp.get("stage"):
+            now = _t.time()
+            hist = list(cp.get("stage_history") or [])
+            prev = cp.get("stage")
+            if prev and cp.get("stage_started_at"):
+                durs = dict(cp.get("stage_durations") or {})
+                durs[prev] = round(now - float(cp["stage_started_at"]), 1)
+                cp["stage_durations"] = durs
+            hist.append({"stage": new_stage, "at": round(now, 1)})
+            cp["stage_history"] = hist
+            cp["stage_started_at"] = round(now, 1)
         cp.update(kw)
-        self.store.update_job(job["id"], checkpoint=cp, state="running")
+        self.store.update_job(job["id"], checkpoint=cp, state=kw.get("state", "running"))
         return cp
 
     def run(self, job_id: str) -> dict:
@@ -246,7 +273,8 @@ class ProductionPipeline:
                 idea = score_idea(topic, niche, target_minutes)
                 cp = self._ckpt(job, stage="research", idea=idea)
                 job = self.store.get_job(job_id)
-                if idea["score"] < 55 and not payload.get("force"):
+                _deep = payload.get("deep_score")
+                if idea["score"] < 55 and not (_deep and _deep >= 55) and not payload.get("force"):
                     self.store.update_job(job_id, state="paused",
                                           error=f"Weak idea (score {idea['score']}). "
                                                 "Resubmit with force=true or a sharper angle.")
@@ -269,9 +297,33 @@ class ProductionPipeline:
                 try:
                     script = llm.write_script(topic, niche, target_minutes)
                 except Exception as e:
-                    # guaranteed local fallback; the failure is recorded, not hidden
+                    # Quota/auth death on the cloud brain: PAUSE (don't silently
+                    # degrade to template junk) unless the user forced it.
+                    _is_or = type(llm).__name__ == "OpenRouterProvider"
+                    _msg = str(e).lower()
+                    if _is_or and not payload.get("force") and any(k in _msg for k in ("429", "quota", "rate", "unauthorized", "401", "403", "no provably-free", "key not set")):
+                        self.store.update_job(job_id, state="paused",
+                                              error=f"Cloud brain unavailable ({e}). Reconnect OpenRouter or set BRAIN_BOOST=local.")
+                        self.store.update_video(video_id, status="paused_quota", metadata={"error": str(e)})
+                        return {"status": "paused_quota", "video_id": video_id}
                     script = prov.TemplateLLM().write_script(topic, niche, target_minutes)
                     script["provider_note"] = f"{type(llm).__name__} failed ({e}); template fallback used"
+                # duration gate: word count must roughly match the requested length
+                def _words(s):
+                    return sum(len(sc.get("narration", "").split()) for sc in s.get("scenes", []))
+                _expected = max(30, int(150 * target_minutes))
+                _w = _words(script)
+                _ratio = round(_w / _expected, 2) if _expected else 0
+                if (_ratio < 0.45 or _ratio > 1.8) and not isinstance(llm, prov.TemplateLLM):
+                    try:
+                        _fix = llm.write_script(topic, niche, target_minutes * (1.0 / max(_ratio, 0.1)) if _ratio > 0 else target_minutes)
+                        if abs(_words(_fix) / _expected - 1) < abs(_ratio - 1):
+                            script = _fix
+                            _w = _words(script); _ratio = round(_w / _expected, 2)
+                    except Exception:
+                        pass
+                script["duration_check"] = {"words": _w, "expected_words": _expected,
+                                            "ratio": _ratio, "ok": 0.45 <= _ratio <= 1.8}
                 # 2b fact-check: one repair pass on flagged scenes, then re-flag
                 fc = factcheck_script(script)
                 if fc["flags"] and not isinstance(llm, prov.TemplateLLM):
@@ -373,13 +425,26 @@ class ProductionPipeline:
                 self.store.add_asset(video_id, "image", str(img_path), sc["index"],
                                      {"provider": prov_used, "prompt": prompt, **gen_info})
                 scene_assets.append({"index": sc["index"], "image": str(img_path), "provider": prov_used})
-                cp = self._ckpt(job, stage="images", scene_assets=scene_assets)
+                cp = self._ckpt(job, stage="images", scene_assets=scene_assets,
+                                progress={"images_done": len(scene_assets), "images_total": len(cp["storyboard"])})
                 job = self.store.get_job(job_id)
             stage_timings["images"] = round(_time.time() - _t_start, 1)
 
-            # 5 tts ------------------------------------------------------
-            tts_provider = prov.get_tts_provider(store=self.store)
-            tts_used = getattr(tts_provider, "id", "mock")
+            # 5 tts (brand voice wired; provider recorded once, reused on resume
+            # so QC never certifies old mock audio under a new provider's name)
+            _brand_tts = channel.get("brand_json") if isinstance(channel.get("brand_json"), dict) else {}
+            if payload.get("voice"):
+                _brand_tts = {**(_brand_tts or {}), "voice": payload["voice"]}
+            tts_provider = prov.get_tts_provider(store=self.store, brand=_brand_tts or {})
+            tts_used = cp.get("tts_provider_used") or getattr(tts_provider, "id", "mock")
+            if not cp.get("tts_provider_used") and cp.get("tts_assets"):
+                try:
+                    _prov_rows = [a for a in self.store.list_assets(video_id) if a["kind"] == "audio"]
+                    if _prov_rows:
+                        tts_used = (_prov_rows[0].get("provenance") or {}).get("provider", tts_used)
+                        cp["tts_provider_used"] = tts_used
+                except Exception:
+                    pass
             tts_assets = {a["index"]: a for a in cp.get("tts_assets", [])}
             duration_by_idx = {}
             for sc in cp["storyboard"]:
@@ -396,9 +461,14 @@ class ProductionPipeline:
                 self.store.add_asset(video_id, "audio", str(audio_path), sc["index"],
                                      {"provider": res.get("provider", tts_used)})
                 tts_assets[sc["index"]] = {"index": sc["index"], "audio": str(audio_path),
-                                           "duration_sec": res["duration_sec"]}
+                                           "duration_sec": res["duration_sec"],
+                                           "provider": res.get("provider", tts_used)}
+                cp.setdefault("tts_provider_used", res.get("provider", tts_used))
+                tts_used = cp["tts_provider_used"]
                 duration_by_idx[sc["index"]] = res["duration_sec"]
-                cp = self._ckpt(job, stage="tts", tts_assets=list(tts_assets.values()))
+                cp = self._ckpt(job, stage="tts", tts_assets=list(tts_assets.values()),
+                                tts_provider_used=tts_used,
+                                progress={"tts_done": len(tts_assets), "tts_total": len(cp["storyboard"])})
                 job = self.store.get_job(job_id)
 
             # 5b STT verification: transcribe real narration, compare to script
@@ -479,11 +549,43 @@ class ProductionPipeline:
                 if not shutil.which("ffmpeg"):
                     raise RuntimeError("ffmpeg not found on PATH (brew install ffmpeg). Assets are checkpointed.")
                 out = vdir / "final.mp4"
+                # caption + music configuration: payload overrides channel brand
+                _caps = {**(channel.get("brand_json", {}).get("captions") or {} if isinstance(channel.get("brand_json"), dict) else {}),
+                         **(payload.get("captions") or {})}
+                _cap_mode = _caps.get("mode") or "burned"
+                _cap_style = {k: v for k, v in _caps.items() if k != "mode"}
+                if _caps.get("preset") and "preset" not in _cap_style:
+                    _cap_style["preset"] = _caps["preset"]
+                _mus = {**(channel.get("brand_json", {}).get("music") or {} if isinstance(channel.get("brand_json"), dict) else {}),
+                        **(payload.get("music") or {})}
+                _music_arg = True
+                _mood = _mus.get("mood") or "calm"
+                _music_info = {"mode": "generated", "mood": _mood}
+                if _mus.get("mode") == "off":
+                    _music_arg = False; _music_info = {"mode": "off"}
+                elif _mus.get("mode") == "import" and _mus.get("track"):
+                    _track = self.data_dir / "music" / Path(str(_mus["track"])).name
+                    if _track.exists():
+                        _music_arg = _track; _music_info = {"mode": "import", "track": _track.name}
+                    else:
+                        _music_info = {"mode": "generated-fallback (import track missing)", "mood": _mood}
+                def _on_seg(done_n, total_n):
+                    try:
+                        _j = self.store.get_job(job_id)
+                        if _j:
+                            _cp2 = dict(_j.get("checkpoint") or {})
+                            _cp2["progress"] = {"render_done": done_n, "render_total": total_n}
+                            self.store.update_job(job_id, checkpoint=_cp2)
+                    except Exception:
+                        pass
                 render_mod.render_video(render_scenes, vdir / "render_work", out,
                                         width=target_w, height=target_h, chapters=chapters,
-                                        music=True, seed_text=topic)
+                                        music=_music_arg, seed_text=topic, mood=_mood,
+                                        caption_mode=_cap_mode, caption_style=_cap_style or None,
+                                        on_progress=_on_seg)
                 cp = self._ckpt(job, stage="render", rendered_path=str(out),
                                 duration_sec=round(cursor, 1), chapters=chapters,
+                                music_info=_music_info, caption_mode=_cap_mode,
                                 encoder=render_mod.detect_encoder(shutil.which("ffmpeg") or "ffmpeg"))
                 job = self.store.get_job(job_id)
                 self.store.add_asset(video_id, "video", str(out), None,
@@ -494,7 +596,8 @@ class ProductionPipeline:
             qc = qc_video(Path(cp["rendered_path"]), expected_scenes=len(render_scenes),
                           scenes=render_scenes,
                           images=[a["image"] for a in scene_assets],
-                          tts_used=tts_used, target_width=target_w)
+                          tts_used=tts_used, target_width=target_w,
+                          target_minutes=target_minutes)
             _fc = cp["script"].get("factcheck") or {}
             _fact_ok = not _fc.get("flags")
             metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and "mock" not in tts_used.lower())
@@ -532,7 +635,10 @@ class ProductionPipeline:
                 "stt_verify": cp.get("stt_verify"),
                 "providers": {"image": getattr(img_provider, "id", "?"), "tts": tts_used,
                               "llm": cp["script"].get("provider", "?"), "render": "ffmpeg-v2",
-                              "encoder": cp.get("encoder")},
+                              "encoder": cp.get("encoder"), "music": cp.get("music_info"),
+                              "captions": cp.get("caption_mode")},
+                "duration_check": cp["script"].get("duration_check"),
+                "stage_durations": cp.get("stage_durations"),
                 "resolution": f"{target_w}x{target_h}",
                 "stage_timings_sec": stage_timings,
                 "publish_ready": metadata_publish_ready,
@@ -557,10 +663,36 @@ class ProductionPipeline:
                     publish_out = _pub(self.store, _v)
             except Exception as e:
                 publish_out = {"status": "publish_error", "error": str(e)}
+            # activity + notification (owner trust layer)
+            try:
+                from .notify import notify as _notify
+                self.store.log_event("production_done", f"Video rendered: {topic}",
+                                     actor="autopilot" if payload.get("autopilot") else "manual",
+                                     channel_id=job["channel_id"], video_id=video_id, job_id=job_id,
+                                     detail={"publish": publish_out, "qc": qc["verdict"]})
+                if publish_out and publish_out.get("status") in ("uploaded", "simulated"):
+                    _notify("YoVideo Maker", f"Video ready: {topic}")
+                elif not metadata_publish_ready:
+                    _notify("YoVideo Maker — blocked", f"Video needs attention: {topic}")
+            except Exception:
+                pass
             return {"status": "done", "video_id": video_id, "path": cp["rendered_path"],
                     "qc": qc, "idea": cp.get("idea"), "metadata": metadata, "publish": publish_out}
 
+        except InterruptedError:
+            self.store.update_job(job_id, state="cancelled", error="cancelled by user")
+            self.store.log_event("production_cancelled", f"Production cancelled: {topic}",
+                                 channel_id=job["channel_id"], video_id=video_id, job_id=job_id)
+            raise
         except Exception as e:  # checkpoint preserved; job resumable
             self.store.update_job(job_id, state="failed", error=str(e))
             self.store.update_video(video_id, status="failed", metadata={"error": str(e)})
+            try:
+                from .notify import notify as _notify2
+                self.store.log_event("production_failed", f"Production failed: {topic} — {e}",
+                                     channel_id=job["channel_id"], video_id=video_id, job_id=job_id,
+                                     detail={"error": str(e)[:300]})
+                _notify2("YoVideo Maker — failed", f"{topic}: {str(e)[:80]}")
+            except Exception:
+                pass
             raise

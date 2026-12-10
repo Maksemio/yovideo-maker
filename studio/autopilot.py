@@ -26,12 +26,31 @@ class Autopilot:
 
     # ------------------------------------------------------------- cycles -
     def research_cycle(self, channel_id: str) -> dict:
-        """Poll every competitor RSS feed; refresh topic clusters."""
+        """Poll every competitor RSS feed; refresh topic clusters; auto-create
+        ideas from clusters so the queue can't silently starve."""
         results = []
         for comp in self.store.list_competitors(channel_id):
             results.append(research_engine.poll_competitor_rss(self.store, comp))
+        created = 0
+        try:
+            vids = self.store.list_competitor_videos(channel_id)
+            ch = self.store.get_channel(channel_id) or {}
+            clusters = research_engine.topic_clusters(vids, top_n=3)
+            for c in clusters:
+                topic = f"How {c['term']} works explained for beginners"
+                rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, None, 10.0)
+                self.store.add_research_report(channel_id, topic, "rss-import", rep)
+                if rep["score"] >= 55:
+                    self.store.add_idea(channel_id, topic, rep["score"], rep)
+                    created += 1
+            if created == 0:
+                self.store.log_event("research_starvation",
+                                     "Research cycle produced no qualifying ideas (queue may starve)",
+                                     channel_id=channel_id, actor="autopilot")
+        except Exception as e:
+            self.store.log_event("research_error", f"Research cycle error: {e}", channel_id=channel_id, actor="autopilot")
         return {"cycle": "research", "competitors": len(results),
-                "ok": sum(1 for r in results if r.get("ok")), "results": results}
+                "ok": sum(1 for r in results if r.get("ok")), "ideas_created": created, "results": results}
 
     def snapshot_cycle(self, channel_id: str) -> dict:
         """Create due checkpoints (24h/7d/14d/30d) per rendered video from
@@ -44,9 +63,14 @@ class Autopilot:
         for v in self.store.list_videos(limit=500):
             if v.get("channel_id") not in (None, channel_id):
                 continue
-            # checkpoints are timed from PUBLISH time when known (not creation);
-            # unpublished local videos use creation time as their local clock.
-            born = v.get("published_at") or v.get("created_at") or now
+            # checkpoints are timed from PUBLISH time (published_at or first
+            # publish record); unpublished videos get NO placeholder snapshots.
+            born = v.get("published_at")
+            if not born:
+                recs = [r for r in self.store.list_publish_records(v["id"]) if r["status"] in ("uploaded", "simulated")]
+                born = recs[0]["created_at"] if recs else None
+            if not born:
+                continue
             for name, hrs in checkpoints:
                 if now - born >= hrs * 3600 and (v["id"], name) not in existing:
                     self.store.add_snapshot(v["id"], name,
@@ -62,13 +86,20 @@ class Autopilot:
         topics, produce it, then publish/export per toggles."""
         ideas = [i for i in self.store.list_ideas(channel_id) if i.get("status") == "queued"]
         ideas.sort(key=lambda i: -(i.get("score") or 0))
+        if not ideas:
+            try:
+                self.store.log_event("idea_starvation", "No queued ideas — run Research or add ideas manually",
+                                     channel_id=channel_id, actor="autopilot")
+            except Exception:
+                pass
         from .publishing import publish_video
         for idea in ideas:
             if (idea.get("score") or 0) < 55:
                 continue
             job = self.store.create_job(channel_id, "produce_video", {
                 "topic": idea["topic"], "niche": "", "target_minutes": 10.0,
-                "force": False, "autopilot": True}, idempotency_key=f"autopilot-{idea['id']}")
+                "force": False, "autopilot": True, "deep_score": idea.get("score")},
+                idempotency_key=f"autopilot-{idea['id']}")
             self.store.update_idea_status(idea["id"], "producing")
             try:
                 result = pipeline_run(job["id"])
@@ -86,7 +117,7 @@ class Autopilot:
                     pub = publish_video(self.store, v)
             return {"cycle": "production", "idea_id": idea["id"], "job_id": job["id"],
                     "result_status": result.get("status"), "publish": pub}
-        return {"cycle": "production", "skipped": "no queued idea >= 55 (quality over frequency)"}
+        return {"cycle": "production", "skipped": "no queued idea >= 55 (quality over frequency) — see Activity for starvation alerts"}
 
     # -------------------------------------------------------------- tick --
     def tick(self, pipeline_run=None) -> dict:

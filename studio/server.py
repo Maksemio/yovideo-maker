@@ -29,7 +29,7 @@ store.recover_interrupted()
 pipeline = ProductionPipeline(store, store.data_dir)
 _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
-app = FastAPI(title="Autonomous YouTube Studio", version="0.1.0")
+app = FastAPI(title="YoVideo Maker", version="0.1.0")
 
 
 def _check_token(request: Request):
@@ -50,6 +50,9 @@ class ProduceIn(BaseModel):
     niche: str | None = None
     target_minutes: float = 1.0
     force: bool = False
+    resolution: str | None = None
+    captions: dict | None = None
+    music: dict | None = None
 
 
 class SettingsIn(BaseModel):
@@ -99,7 +102,15 @@ def start_downloads_ep(body: DownloadsIn, request: Request):
 @app.get("/api/downloads")
 def list_downloads():
     from .downloads import list_jobs
-    return list_jobs()
+    return list_jobs(store)
+
+
+@app.post("/api/downloads/{job_id}/cancel")
+def cancel_download(job_id: str, request: Request):
+    _check_token(request)
+    from .downloads import cancel_job
+    cancel_job(job_id, store)
+    return {"ok": True}
 
 
 class BenchRunIn(BaseModel):
@@ -150,6 +161,17 @@ def _run_job(job_id: str):
         pass  # state/error persisted on the job row
 
 
+def _dispatch_queued():
+    """Actually RUN recovered queued jobs (startup recovery previously only
+    flipped state; nothing dispatched them — stranded forever)."""
+    for j in store.list_jobs(limit=200):
+        if j["state"] in ("queued",):
+            threading.Thread(target=_run_job, args=(j["id"],), daemon=True).start()
+
+
+_dispatch_queued()
+
+
 @app.post("/api/produce")
 def produce(body: ProduceIn, request: Request):
     _check_token(request)
@@ -159,6 +181,7 @@ def produce(body: ProduceIn, request: Request):
     job = store.create_job(channel["id"], "produce_video", {
         "topic": body.topic, "niche": body.niche or channel.get("niche"),
         "target_minutes": body.target_minutes, "force": body.force,
+        "resolution": body.resolution, "captions": body.captions, "music": body.music,
     })
     threading.Thread(target=_run_job, args=(job["id"],), daemon=True).start()
     return {"job_id": job["id"], "channel_id": channel["id"], "status": "queued"}
@@ -220,7 +243,7 @@ def free_models():
 # ======================================================================
 FEATURE_DEFAULTS = {"AUTO_UPLOAD": "1", "VISIBILITY": "private", "AUTOPILOT_ENABLED": "0",
                     "RESEARCH_TIER": "auto", "BRAIN_BOOST": "auto", "DEV_TOKEN_FILE": "0",
-                    "WIZARD_DONE": "0"}
+                    "WIZARD_DONE": "0", "OPENROUTER_MODEL": ""}
 
 
 def _tier(channel_id: str | None) -> str:
@@ -435,7 +458,25 @@ def autopilot_tick(request: Request):
 def emergency_stop(request: Request):
     _check_token(request)
     store.set_feature("AUTOPILOT_ENABLED", "0")
-    return {"autopilot": "stopped"}
+    cancelled = 0
+    for j in store.list_jobs(limit=200):
+        if j["state"] == "running":
+            store.update_job(j["id"], state="cancelled", error="emergency stop")
+            cancelled += 1
+    store.log_event("emergency_stop", f"Emergency stop — cancelled {cancelled} running job(s)", actor="user")
+    return {"autopilot": "stopped", "cancelled_running": cancelled}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, request: Request):
+    _check_token(request)
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    store.update_job(job_id, state="cancelled", error="cancelled by user")
+    store.log_event("job_cancelled", f"Job cancelled: {(j.get('payload') or {}).get('topic', job_id)}",
+                    channel_id=j.get("channel_id"), job_id=job_id, actor="user")
+    return {"ok": True, "state": "cancelled"}
 
 
 # ---- analytics / experiments --------------------------------------------
@@ -544,6 +585,84 @@ def yt_exchange(body: YtExchangeIn, request: Request):
     return {"connected": bool(tok.get("refresh_token")), "has_access_token": bool(tok.get("access_token"))}
 
 
+@app.get("/oauth/callback")
+def yt_callback(code: str = ""):
+    """Real loopback callback: browser lands here after consent (no copy-paste)."""
+    from fastapi.responses import HTMLResponse
+    if not code:
+        return HTMLResponse("<h2>Missing code</h2><p>Close this tab and try connecting again from YoVideo Maker Settings.</p>")
+    cid = store.get_setting("GOOGLE_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID", "")
+    secret = load_token(store, "google-client-secret") or os.environ.get("GOOGLE_CLIENT_SECRET", "")
+    try:
+        tok = exchange_code(cid, secret, code)
+        if tok.get("refresh_token"):
+            save_token(store, "youtube-refresh-token", tok["refresh_token"],
+                       dev_fallback=store.feature("DEV_TOKEN_FILE", "0") == "1")
+            store.log_event("youtube_connected", "YouTube connected via OAuth callback", actor="user")
+            return HTMLResponse("<h2>✅ YoVideo Maker connected to YouTube</h2><p>You can close this tab and return to the studio.</p>")
+    except Exception as e:
+        return HTMLResponse(f"<h2>Connection failed</h2><p>{e}</p><p>Close this tab and try again from Settings.</p>")
+    return HTMLResponse("<h2>Connected without refresh token</h2><p>Please revoke and reconnect once more.</p>")
+
+
+@app.post("/api/youtube/disconnect")
+def yt_disconnect(request: Request):
+    _check_token(request)
+    from .publishing import delete_token
+    delete_token(store, "youtube-refresh-token")
+    return {"connected": False}
+
+
+# ---- OpenRouter (paste key + pick model) --------------------------------
+class OpenRouterConnectIn(BaseModel):
+    api_key: str
+
+
+@app.get("/api/openrouter/status")
+def openrouter_status():
+    from .providers import _or_connected
+    return {"connected": _or_connected(store),
+            "model": store.feature("OPENROUTER_MODEL", ""),
+            "source": "keychain" if load_token(store, "openrouter-api-key") else ("env" if os.environ.get("STUDIO_OPENROUTER_KEY") else "none")}
+
+
+@app.post("/api/openrouter/connect")
+def openrouter_connect(body: OpenRouterConnectIn, request: Request):
+    _check_token(request)
+    key = (body.api_key or "").strip()
+    if not key:
+        raise HTTPException(400, "api_key required")
+    where = save_token(store, "openrouter-api-key", key,
+                       dev_fallback=store.feature("DEV_TOKEN_FILE", "0") == "1")
+    from .providers import clear_llm_cache
+    clear_llm_cache()
+    store.log_event("openrouter_connected", "OpenRouter key connected", actor="user")
+    return {"connected": True, "stored": where}
+
+
+@app.post("/api/openrouter/disconnect")
+def openrouter_disconnect(request: Request):
+    _check_token(request)
+    from .publishing import delete_token
+    delete_token(store, "openrouter-api-key")
+    from .providers import clear_llm_cache
+    clear_llm_cache()
+    return {"connected": False}
+
+
+class OpenRouterModelIn(BaseModel):
+    model_id: str
+
+
+@app.post("/api/openrouter/model")
+def openrouter_set_model(body: OpenRouterModelIn, request: Request):
+    _check_token(request)
+    store.set_feature("OPENROUTER_MODEL", body.model_id)
+    from .providers import clear_llm_cache
+    clear_llm_cache()
+    return {"model": body.model_id}
+
+
 # ---- health / wizard -------------------------------------------------------
 @app.get("/api/health/full")
 def health_full():
@@ -587,19 +706,44 @@ class ScriptEditIn(BaseModel):
 
 @app.post("/api/jobs/{job_id}/script")
 def edit_script(job_id: str, body: ScriptEditIn, request: Request):
+    """Granular edit: only scenes whose narration/brief changed lose their
+    cached audio/image assets. One typo ≠ full redo of the whole video."""
     _check_token(request)
     j = store.get_job(job_id)
     if not j:
         raise HTTPException(404, "job not found")
     cp = dict(j.get("checkpoint") or {})
+    old_scenes = {s.get("index"): s for s in (cp.get("storyboard") or [])}
     script = cp.get("script") or {}
-    script["scenes"] = body.scenes
+    new_scenes = []
+    for i, sc in enumerate(body.scenes):
+        sc = dict(sc)
+        sc.setdefault("index", i)
+        new_scenes.append(sc)
+    script["scenes"] = new_scenes
+    storyboard = []
+    for sc in new_scenes:
+        storyboard.append({**sc, "image_prompt": sc.get("visual_brief") or sc.get("image_prompt") or "",
+                           "transition": "crossfade"})
     cp["script"] = script
-    for k in ("storyboard", "scene_assets", "tts_assets", "stt_verify", "rendered_path", "qc"):
+    cp["storyboard"] = storyboard
+    def _unchanged(idx, fields):
+        old = old_scenes.get(idx)
+        new = storyboard[idx] if idx < len(storyboard) else {}
+        return old is not None and all((old.get(f) or "") == (new.get(f) or "") for f in fields)
+    cp["scene_assets"] = [a for a in (cp.get("scene_assets") or [])
+                          if _unchanged(a["index"], ["visual_brief", "image_prompt"])]
+    cp["tts_assets"] = [a for a in (cp.get("tts_assets") or [])
+                        if _unchanged(a["index"], ["narration"])]
+    enh = cp.get("enhanced_prompts") or {}
+    cp["enhanced_prompts"] = {k: v for k, v in enh.items()
+                              if _unchanged(int(k), ["visual_brief", "image_prompt"]) if str(k).isdigit()}
+    for k in ("stt_verify", "rendered_path", "qc"):
         cp.pop(k, None)
     store.update_job(job_id, checkpoint=cp, state="queued")
     threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
-    return {"ok": True, "status": "requeued"}
+    return {"ok": True, "status": "requeued",
+            "kept_images": len(cp["scene_assets"]), "kept_audio": len(cp["tts_assets"])}
 
 
 @app.post("/api/jobs/{job_id}/scenes/{idx}/regen-image")
@@ -629,7 +773,44 @@ def regen_image(job_id: str, idx: int, request: Request):
     for k in ("rendered_path", "qc"):
         cp.pop(k, None)
     store.update_job(job_id, checkpoint=cp, state="queued")
-    return {"ok": True, "provider": used, "path": str(img_path)}
+    threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
+    return {"ok": True, "provider": used, "path": str(img_path), "rerendering": True}
+
+
+@app.post("/api/jobs/{job_id}/scenes/{idx}/regen-audio")
+def regen_audio(job_id: str, idx: int, request: Request):
+    """Re-synthesize ONE scene's narration (voice fix without full redo)."""
+    _check_token(request)
+    j = store.get_job(job_id)
+    if not j:
+        raise HTTPException(404, "job not found")
+    cp = dict(j.get("checkpoint") or {})
+    sb = cp.get("storyboard") or []
+    if idx >= len(sb):
+        raise HTTPException(404, "scene not found")
+    from .providers import get_tts_provider, MockTTSProvider
+    ch = store.get_channel(j["channel_id"]) or {}
+    brand = ch.get("brand_json") if isinstance(ch.get("brand_json"), dict) else {}
+    provider = get_tts_provider(store=store, brand=brand or {})
+    vdir = store.data_dir / "videos" / cp.get("video_id", "")
+    audio_path = vdir / f"scene_{idx:04d}.wav"
+    try:
+        res = provider.synthesize(sb[idx]["narration"], audio_path)
+        used = res.get("provider", getattr(provider, "id", "?"))
+    except Exception:
+        res = MockTTSProvider().synthesize(sb[idx]["narration"], audio_path)
+        used = "mock-tone-tts (fallback)"
+    audio_path = Path(res.get("path", audio_path))
+    store.add_asset(cp.get("video_id", ""), "audio", str(audio_path), idx, {"provider": used, "regen": True})
+    tts_assets = [a for a in cp.get("tts_assets", []) if a.get("index") != idx]
+    tts_assets.append({"index": idx, "audio": str(audio_path), "duration_sec": res["duration_sec"], "provider": used})
+    cp["tts_assets"] = tts_assets
+    cp["tts_provider_used"] = used
+    for k in ("rendered_path", "qc", "stt_verify"):
+        cp.pop(k, None)
+    store.update_job(job_id, checkpoint=cp, state="queued")
+    threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
+    return {"ok": True, "provider": used, "duration_sec": res["duration_sec"], "rerendering": True}
 
 
 def _resolve_media(p: str | None) -> Path | None:
@@ -647,20 +828,123 @@ def _resolve_media(p: str | None) -> Path | None:
 
 @app.get("/api/events/stream")
 def events_stream():
-    """SSE: job/download snapshots every 2s (used by the React frontend)."""
+    """SSE: enriched job snapshots (stage, progress, elapsed, ETA) every 2s."""
     import json as _json
     from fastapi.responses import StreamingResponse
+
+    def _eta(job):
+        cp = job.get("checkpoint") or {}
+        prog = cp.get("progress") or {}
+        elapsed = max(0.0, _time.time() - (job.get("created_at") or _time.time()))
+        eta = None
+        done = prog.get("images_done") or prog.get("tts_done") or prog.get("render_done")
+        total = prog.get("images_total") or prog.get("tts_total") or prog.get("render_total")
+        if done and total and done > 0:
+            eta = round(elapsed / done * (total - done))
+        return {"id": job["id"], "state": job["state"], "stage": cp.get("stage"),
+                "progress": prog, "elapsed_sec": round(elapsed), "eta_sec": eta,
+                "updated_at": job.get("updated_at"), "topic": (job.get("payload") or {}).get("topic")}
 
     def gen():
         last = None
         while True:
-            snap = _json.dumps({"jobs": [(j["id"], j["state"], (j.get("checkpoint") or {}).get("stage"))
-                                         for j in store.list_jobs(limit=10)]})
+            snap = _json.dumps({"jobs": [_eta(j) for j in store.list_jobs(limit=10)]})
             if snap != last:
                 yield f"data: {snap}\n\n"
                 last = snap
             _time.sleep(2)
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.get("/api/activity")
+def activity(limit: int = 100):
+    return store.list_events(limit)
+
+
+@app.get("/media/{video_id}/thumbnail_{n}.png")
+def media_thumb_variant(video_id: str, n: int):
+    v = store.get_video(video_id)
+    thumbs = (v.get("metadata") or {}).get("thumbnails") or []
+    f = _resolve_media(thumbs[n]) if 0 <= n < len(thumbs) else None
+    if not f:
+        raise HTTPException(404, "thumbnail variant not found")
+    return FileResponse(f, media_type="image/png")
+
+
+class ThumbPickIn(BaseModel):
+    index: int
+
+
+@app.post("/api/videos/{video_id}/thumbnail")
+def pick_thumbnail(video_id: str, body: ThumbPickIn, request: Request):
+    _check_token(request)
+    v = store.get_video(video_id)
+    if not v:
+        raise HTTPException(404, "video not found")
+    thumbs = (v.get("metadata") or {}).get("thumbnails") or []
+    if not (0 <= body.index < len(thumbs)):
+        raise HTTPException(404, "thumbnail variant not found")
+    store.update_video(video_id, thumbnail_path=thumbs[body.index])
+    return {"ok": True, "thumbnail_path": thumbs[body.index]}
+
+
+@app.get("/media/{video_id}/scene_{idx}.png")
+def media_scene(video_id: str, idx: int):
+    for a in store.list_assets(video_id):
+        if a["kind"] == "image" and a.get("scene_index") == idx:
+            f = _resolve_media(a["path"])
+            if f:
+                return FileResponse(f, media_type="image/png")
+    raise HTTPException(404, "scene image not found")
+
+
+@app.get("/media/{video_id}/subs.ass")
+def media_subs(video_id: str):
+    v = store.get_video(video_id)
+    if v and v.get("path"):
+        f = Path(v["path"]).parent / "subs.ass"
+        if f.exists():
+            return FileResponse(f, media_type="text/plain")
+    raise HTTPException(404, "subs not found")
+
+
+@app.get("/api/music")
+def music_library():
+    mdir = store.data_dir / "music"
+    mdir.mkdir(parents=True, exist_ok=True)
+    tracks = []
+    for p in sorted(mdir.iterdir()):
+        if p.suffix.lower() in (".wav", ".mp3", ".ogg", ".m4a", ".flac"):
+            tracks.append({"name": p.name, "path": str(p), "size_kb": p.stat().st_size // 1024})
+    from .render import MUSIC_MOODS
+    return {"tracks": tracks, "generated_moods": list(MUSIC_MOODS),
+            "note": "Generated beds are original synthesis (monetization-safe). Imported tracks: provenance is your responsibility."}
+
+
+class TtsPreviewIn(BaseModel):
+    voice: str = "kokoro:af_heart"
+    text: str = "Hello, this is a voice preview from YoVideo Maker."
+
+
+@app.post("/api/tts/preview")
+def tts_preview(body: TtsPreviewIn, request: Request):
+    _check_token(request)
+    from .providers import get_tts_provider
+    pdir = store.data_dir / "previews"
+    pdir.mkdir(parents=True, exist_ok=True)
+    out = pdir / "preview.wav"
+    provider = get_tts_provider(store=store, brand={"voice": body.voice})
+    res = provider.synthesize(body.text, out)
+    return {"ok": True, "provider": res.get("provider"), "url": "/media/preview.wav",
+            "duration_sec": res.get("duration_sec")}
+
+
+@app.get("/media/preview.wav")
+def media_preview():
+    f = store.data_dir / "previews" / "preview.wav"
+    if not f.exists():
+        raise HTTPException(404, "no preview yet")
+    return FileResponse(f, media_type="audio/wav")
 
 
 @app.get("/media/{video_id}/final.mp4")
@@ -701,7 +985,7 @@ def root():
     if idx.exists():
         return FileResponse(idx)
     idx = STATIC / "index.html"
-    return FileResponse(idx) if idx.exists() else JSONResponse({"app": "Autonomous YouTube Studio", "ui": "missing"})
+    return FileResponse(idx) if idx.exists() else JSONResponse({"app": "YoVideo Maker", "ui": "missing"})
 
 
 if __name__ == "__main__":

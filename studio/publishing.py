@@ -44,6 +44,27 @@ def keychain_get(account: str) -> str | None:
         return None
 
 
+def keychain_delete(account: str) -> bool:
+    try:
+        r = subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE,
+                            "-a", account], capture_output=True, text=True, timeout=20)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def delete_token(store, account: str) -> None:
+    keychain_delete(account)
+    p = _dev_token_path(store)
+    if p.exists():
+        try:
+            data = json.loads(p.read_text())
+            data.pop(account, None)
+            p.write_text(json.dumps(data))
+        except Exception:
+            pass
+
+
 def _dev_token_path(store) -> Path:
     return store.data_dir / ".dev-tokens.json"
 
@@ -137,7 +158,9 @@ class YouTubeProvider:
     def __init__(self, store):
         self.store = store
         self.client_id = store.get_setting("GOOGLE_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID", "")
-        self.client_secret = store.get_setting("GOOGLE_CLIENT_SECRET") or os.environ.get("GOOGLE_CLIENT_SECRET", "")
+        self.client_secret = (load_token(store, "google-client-secret")
+                              or store.get_setting("GOOGLE_CLIENT_SECRET")
+                              or os.environ.get("GOOGLE_CLIENT_SECRET", ""))
 
     def connected(self) -> bool:
         return bool(self.client_id and load_token(self.store, "youtube-refresh-token"))
@@ -194,16 +217,22 @@ class YouTubeProvider:
 
 def publish_video(store, video: dict) -> dict:
     """Respects toggles. AUTO_UPLOAD off -> returns skipped record.
-    QC failure -> NEVER publishes (recorded as blocked)."""
+    QC failure -> NEVER publishes (recorded as blocked).
+    Idempotent: a video already uploaded/simulated returns the existing record."""
     auto = store.feature("AUTO_UPLOAD", "1") == "1"
     visibility = store.feature("VISIBILITY", "private")
-    if video.get("quality_score") is not None and (video.get("quality_score") or 0) < 100:
-        # metadata publish_ready is the authority when present
-        pass
+    # dedup: never publish the same video twice (pipeline + autopilot both call this)
+    for rec in store.list_publish_records(video["id"]):
+        if rec["status"] in ("uploaded", "simulated"):
+            return {"status": "already_published", "record_id": rec["id"],
+                    "external_id": rec.get("external_id"), "url": rec.get("url")}
     meta = video.get("metadata") or {}
-    if meta.get("publish_ready") is False:
+    # gate on the actual QC verdict + fact flags, not a self-reported boolean
+    _qc = meta.get("qc") or {}
+    _fc = meta.get("factcheck") or {}
+    if _qc.get("verdict") != "pass" or _fc.get("flags") or meta.get("publish_ready") is False:
         pid = store.add_publish_record(video["id"], "gate", "blocked_qc", "", "", visibility,
-                                       {"reason": "QC did not pass"})
+                                       {"qc_verdict": _qc.get("verdict"), "fact_flags": len(_fc.get("flags") or [])})
         return {"status": "blocked_qc", "record_id": pid}
     if not auto:
         pid = store.add_publish_record(video["id"], "gate", "skipped_auto_upload_off", "", "", visibility, {})

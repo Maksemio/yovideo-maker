@@ -100,6 +100,16 @@ CREATE TABLE IF NOT EXISTS ideas (
     score REAL, report TEXT NOT NULL DEFAULT '{}', status TEXT DEFAULT 'queued',
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS activity_events (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, actor TEXT DEFAULT 'manual',
+    channel_id TEXT, video_id TEXT, job_id TEXT, message TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS download_jobs (
+    id TEXT PRIMARY KEY, model_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+    downloaded_gb REAL DEFAULT 0, size_gb REAL DEFAULT 0, error TEXT,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL
+);
 """
 
 
@@ -167,6 +177,24 @@ class Store:
         return self.get_setting("STRICT_FREE_MODE", "1") == "1"
 
     # -- channels ---------------------------------------------------------
+    def _chan(self, row) -> dict | None:
+        """Normalize a channel row: *_json TEXT columns -> parsed objects.
+        (Previously only update_channel parsed them; pipeline/UI reads got
+        raw strings and brand settings were silently inert.)"""
+        if not row:
+            return None
+        d = dict(row)
+        for k in ("brand_json", "schedule_json", "permissions_json"):
+            v = d.get(k)
+            if isinstance(v, str):
+                try:
+                    d[k] = json.loads(v or "{}")
+                except Exception:
+                    d[k] = {}
+            elif v is None:
+                d[k] = {}
+        return d
+
     def create_channel(self, name: str, niche: str = "", language: str = "en") -> dict:
         cid = uuid.uuid4().hex[:12]
         self.conn.execute(
@@ -178,10 +206,10 @@ class Store:
 
     def get_channel(self, channel_id: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
-        return dict(row) if row else None
+        return self._chan(row)
 
     def list_channels(self) -> list[dict]:
-        return [dict(r) for r in self.conn.execute("SELECT * FROM channels ORDER BY created_at")]
+        return [self._chan(r) for r in self.conn.execute("SELECT * FROM channels ORDER BY created_at")]
 
     def ensure_default_channel(self) -> dict:
         chans = self.list_channels()
@@ -191,6 +219,11 @@ class Store:
 
     # -- jobs -------------------------------------------------------------
     def create_job(self, channel_id: str, kind: str, payload: dict, idempotency_key: str | None = None) -> dict:
+        if idempotency_key:
+            existing = self.conn.execute(
+                "SELECT id FROM jobs WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+            if existing:
+                return self.get_job(existing["id"])  # idempotent: never poison-pill
         jid = uuid.uuid4().hex[:16]
         now = time.time()
         self.conn.execute(
@@ -331,15 +364,7 @@ class Store:
             vals.append(channel_id)
             self.conn.execute(f"UPDATE channels SET {','.join(cols)} WHERE id=?", vals)
             self.conn.commit()
-        ch = self.get_channel(channel_id)
-        if ch:
-            for k in ("brand_json", "schedule_json", "permissions_json"):
-                if ch.get(k):
-                    try:
-                        ch[k] = json.loads(ch[k])
-                    except Exception:
-                        pass
-        return ch
+        return self.get_channel(channel_id)
 
     # -- feature settings (toggles) ---------------------------------------
     def feature(self, key: str, default: str) -> str:
@@ -528,3 +553,38 @@ class Store:
             d["detail"] = json.loads(d["detail"] or "{}")
             out.append(d)
         return out
+
+    # -- activity / download jobs ------------------------------------------
+    def log_event(self, kind: str, message: str, actor: str = "manual", channel_id: str | None = None,
+                  video_id: str | None = None, job_id: str | None = None, detail: dict | None = None) -> str:
+        eid = uuid.uuid4().hex[:16]
+        self.conn.execute(
+            "INSERT INTO activity_events(id,kind,actor,channel_id,video_id,job_id,message,detail,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (eid, kind, actor, channel_id, video_id, job_id, message, json.dumps(detail or {}), time.time()))
+        self.conn.commit()
+        return eid
+
+    def list_events(self, limit: int = 100) -> list[dict]:
+        out = []
+        for r in self.conn.execute("SELECT * FROM activity_events ORDER BY created_at DESC LIMIT ?", (limit,)):
+            d = dict(r)
+            try:
+                d["detail"] = json.loads(d["detail"] or "{}")
+            except Exception:
+                d["detail"] = {}
+            out.append(d)
+        return out
+
+    def upsert_download_job(self, job_id: str, model_id: str, status: str, downloaded_gb: float = 0.0,
+                            size_gb: float = 0.0, error: str | None = None):
+        now = time.time()
+        self.conn.execute(
+            "INSERT INTO download_jobs(id,model_id,status,downloaded_gb,size_gb,error,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status, "
+            "downloaded_gb=excluded.downloaded_gb, size_gb=excluded.size_gb, error=excluded.error, updated_at=excluded.updated_at",
+            (job_id, model_id, status, downloaded_gb, size_gb, error, now, now))
+        self.conn.commit()
+
+    def list_download_jobs_db(self, limit: int = 50) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM download_jobs ORDER BY created_at DESC LIMIT ?", (limit,))]

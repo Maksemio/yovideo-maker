@@ -1,79 +1,91 @@
 #!/usr/bin/env bash
-# Autonomous YouTube Studio — one-command installer (macOS Apple Silicon primary,
-# Linux supported). Idempotent: safe to re-run; downloads resume from cache.
+# YoVideo Maker — one-command installer (macOS Apple Silicon primary, Linux supported).
+# Idempotent and resumable: safe to re-run. Tier plan comes from studio/tiers.py
+# (single source of truth) — never hardcoded here.
 #
 #   ./install.sh              full install for this Mac's tier, then launch
 #   ./install.sh --dry-run    print the plan, change nothing
 #   ./install.sh --no-models  install code+deps only (download models in wizard)
+#   ./install.sh --no-launch  install, but don't start the server
 set -uo pipefail
 cd "$(dirname "$0")"
 
-DRY_RUN=0; WITH_MODELS=1
+DRY_RUN=0; WITH_MODELS=1; LAUNCH=1
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
     --no-models) WITH_MODELS=0 ;;
+    --no-launch) LAUNCH=0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
 
 say() { printf '\n==> %s\n' "$*"; }
-run() {
-  if [ "$DRY_RUN" = 1 ]; then echo "  [dry-run] $*"; else eval "$*"; fi
-}
+run() { if [ "$DRY_RUN" = 1 ]; then echo "  [dry-run] $*"; else eval "$*"; fi; }
+die() { echo "ERROR: $*" >&2; echo "Fix the above and re-run ./install.sh (it's safe and resumes)." >&2; exit 1; }
 
-say "Autonomous YouTube Studio — installer"
+say "YoVideo Maker — installer"
 OS="$(uname -s)"; ARCH="$(uname -m)"
 echo "OS=$OS ARCH=$ARCH"
-if [ "$OS" = "Darwin" ]; then
-  RAM_GB=$(sysctl -n hw.memsize | awk '{printf "%d", $1/1000000000}')
-else
-  RAM_GB=$(free -g 2>/dev/null | awk '/Mem:/{print $2}' || echo 16)
-fi
-if [ "$RAM_GB" -ge 32 ]; then TIER=studio; EXTRAS="dev mlx kokoro diffusers whisper"
-elif [ "$RAM_GB" -ge 16 ]; then TIER=balanced; EXTRAS="dev mlx kokoro diffusers whisper"
-else TIER=entry; EXTRAS="dev mlx kokoro diffusers"; fi
-echo "RAM=${RAM_GB}GB -> tier=$TIER"
+[ "$OS" = "Darwin" ] && [ "$ARCH" != "arm64" ] && echo "WARNING: Apple Silicon recommended; MLX models need arm64. Continuing anyway."
 
 say "System tools"
 command -v uv >/dev/null 2>&1 || run "curl -LsSf https://astral.sh/uv/install.sh | sh"
 export PATH="$HOME/.local/bin:$PATH"
+command -v uv >/dev/null 2>&1 || [ "$DRY_RUN" = 1 ] || die "uv installer missing — install from https://docs.astral.sh/uv/"
 if ! command -v ffmpeg >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then run "brew install ffmpeg espeak-ng"
-  else echo "WARNING: ffmpeg not found and Homebrew unavailable. Install ffmpeg (https://ffmpeg.org/download.html) then re-run."; fi
+  else die "ffmpeg not found and Homebrew unavailable. Install Homebrew (https://brew.sh) or ffmpeg (https://ffmpeg.org/download.html), then re-run."
+  fi
 fi
-command -v espeak-ng >/dev/null 2>&1 || echo "NOTE: espeak-ng missing (Kokoro voice) — brew install espeak-ng"
+command -v espeak-ng >/dev/null 2>&1 || echo "NOTE: espeak-ng missing — voice quality reduced. brew install espeak-ng"
 
-say "Python environment (extras: $EXTRAS)"
-EXTRA_FLAGS=""; for e in $EXTRAS; do EXTRA_FLAGS="$EXTRA_FLAGS --extra $e"; done
-run "uv sync $EXTRA_FLAGS"
+say "Python environment"
+# Tier comes from studio/tiers.py via the CLI (no hardcoded lists here)
+PLAN_JSON=""
+if [ -x .venv/bin/studio ]; then PLAN_JSON="$(.venv/bin/studio tiers-json 2>/dev/null || true)"; fi
+EXTRA_FLAGS="--extra dev --extra mlx --extra kokoro --extra diffusers --extra whisper"
+echo "Extras: $EXTRA_FLAGS (tier-specific extras are a subset; installing all keeps later upgrades download-free)"
+run "uv sync $EXTRA_FLAGS" || die "uv sync failed (see output above)."
+[ "$DRY_RUN" = 1 ] || PLAN_JSON="$(.venv/bin/studio tiers-json 2>/dev/null || true)"
+TIER="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["detected_tier"])' 2>/dev/null || echo balanced)"
+TOTAL_GB="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; print([p["total_gb"] for p in json.load(sys.stdin)["plans"] if p["tier"]=="'"$TIER"'"][0])' 2>/dev/null || echo '?')"
+echo "Detected tier: $TIER (recommended models ≈ ${TOTAL_GB} GB)"
+
+if [ "$WITH_MODELS" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+  FREE_GB=$(df -g . | awk 'NR==2{print $4}')
+  case "$TOTAL_GB" in ''|*[!0-9.]*) : ;; *) [ "$(echo "$FREE_GB < $TOTAL_GB + 8" | bc 2>/dev/null || echo 0)" = "1" ] && die "Not enough free disk: need ~${TOTAL_GB}GB models + 8GB headroom, have ${FREE_GB}GB. Free space or re-run with --no-models." ;; esac
+fi
 
 say "Frontend (React build)"
 if command -v npm >/dev/null 2>&1; then
-  run "npm install --prefix apps/web && npm run build --prefix apps/web"
+  run "npm install --prefix apps/web && npm run build --prefix apps/web" || echo "WARNING: frontend build failed — vanilla fallback UI will be served."
 else
-  echo "NOTE: npm not found — falling back to the built-in vanilla UI. Install Node.js for the React UI."
+  echo "NOTE: npm/Node not found — serving the built-in fallback UI. Install Node.js for the full React UI."
 fi
 
 if [ "$WITH_MODELS" = 1 ]; then
-  say "Models for tier=$TIER (resumable; FLUX only on studio tier)"
+  say "Models for tier=$TIER (resumable, benchmarked after download)"
   if [ "$DRY_RUN" = 1 ]; then
     echo "  [dry-run] .venv/bin/studio tiers"
   else
     .venv/bin/studio tiers || true
-    case "$TIER" in
-      entry)    MODELS="mlx-qwen3-4b-4bit kokoro-82m dreamlike-photoreal-2.0" ;;
-      balanced) MODELS="mlx-qwen3-8b-4bit kokoro-82m mlx-whisper dreamlike-photoreal-2.0" ;;
-      studio)   MODELS="mlx-qwen3-8b-4bit kokoro-82m mlx-whisper dreamlike-photoreal-2.0 flux.2-klein-4b" ;;
-    esac
+    # model list straight from the tier plan JSON (single source of truth)
+    MODELS="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys
+p=json.load(sys.stdin); t=p["detected_tier"]
+print(" ".join(m["id"] for pl in p["plans"] if pl["tier"]==t for m in pl["models"]))' 2>/dev/null)"
     for m in $MODELS; do
-      echo "Downloading + benchmarking $m (safe to Ctrl-C; resume by re-running)…"
-      .venv/bin/studio download-model "$m" || echo "WARNING: $m incomplete — re-run installer or use the wizard later."
+      echo "Downloading + benchmarking $m (Ctrl-C safe; re-running resumes)…"
+      .venv/bin/studio download-model "$m" || echo "WARNING: $m incomplete — re-run installer or finish it in the wizard later."
     done
   fi
 fi
 
 say "Done"
-echo "Start:  ./start.sh     (http://127.0.0.1:8765 — then complete the Setup Wizard)"
-echo "Stop:   ./stop.sh"
-if [ "$DRY_RUN" = 1 ]; then echo "(dry-run: nothing was installed)"; fi
+echo "Start: ./start.sh   Stop: ./stop.sh   (http://127.0.0.1:8765 — then complete the Setup Wizard)"
+if [ "$LAUNCH" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+  echo "Launching…"
+  (sleep 2; command -v open >/dev/null 2>&1 && open http://127.0.0.1:8765 || true) &
+  exec .venv/bin/studio serve
+fi
+[ "$DRY_RUN" = 1 ] && echo "(dry-run: nothing was installed)"

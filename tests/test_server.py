@@ -9,7 +9,7 @@ def test_health_and_hardware():
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ok"] is True
     hw = client.get("/api/hardware").json()
-    assert hw["tier"] in ("entry", "balanced", "studio")
+    assert hw["tier"] in ("entry", "balanced", "professional", "studio")
     assert hw["total_ram_gb"] > 0
 
 

@@ -75,56 +75,6 @@ wheels = [
 ]
 
 [[package]]
-name = "autonomous-youtube-studio"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "fastapi" },
-    { name = "httpx" },
-    { name = "pillow" },
-    { name = "pydantic" },
-    { name = "uvicorn", extra = ["standard"] },
-]
-
-[package.optional-dependencies]
-dev = [
-    { name = "pytest" },
-]
-diffusers = [
-    { name = "accelerate" },
-    { name = "diffusers" },
-    { name = "transformers" },
-]
-kokoro = [
-    { name = "kokoro" },
-    { name = "soundfile" },
-]
-mlx = [
-    { name = "mlx-lm" },
-]
-whisper = [
-    { name = "mlx-whisper" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "accelerate", marker = "extra == 'diffusers'", specifier = ">=0.30" },
-    { name = "diffusers", marker = "extra == 'diffusers'", specifier = ">=0.30" },
-    { name = "fastapi", specifier = ">=0.110" },
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "kokoro", marker = "extra == 'kokoro'", specifier = ">=0.9" },
-    { name = "mlx-lm", marker = "extra == 'mlx'", specifier = ">=0.19" },
-    { name = "mlx-whisper", marker = "extra == 'whisper'", specifier = ">=0.4" },
-    { name = "pillow", specifier = ">=10.0" },
-    { name = "pydantic", specifier = ">=2.6" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
-    { name = "soundfile", marker = "extra == 'kokoro'", specifier = ">=0.12" },
-    { name = "transformers", marker = "extra == 'diffusers'", specifier = ">=4.40" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
-]
-provides-extras = ["dev", "mlx", "kokoro", "diffusers", "whisper"]
-
-[[package]]
 name = "babel"
 version = "2.19.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4140,6 +4090,56 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/5f/ea/56eddba6249fae5361b53eb62e2e25ad86cabec4632d943d356aba8dea1b/wrapt-2.5.2-cp315-cp315t-win_arm64.whl", hash = "sha256:fa642d3781c061579cb138773add4a55b16f99de9ebc41603e89a756cf9e62c6", size = 106397, upload-time = "2026-10-29T23:06:20.826Z" },
     { url = "https://files.pythonhosted.org/packages/77/8b/1ea57b936b70f98e8e7620a352578096d778dbee95b262f73c066d210ffb/wrapt-2.5.2-py3-none-any.whl", hash = "sha256:61eb54e9540ea522c2c4752a57549a83d3c67e6704ed708403d28e067aaf90f0", size = 82025, upload-time = "2026-10-29T23:06:38.56Z" },
 ]
+
+[[package]]
+name = "yovideo-maker"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "pillow" },
+    { name = "pydantic" },
+    { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+]
+diffusers = [
+    { name = "accelerate" },
+    { name = "diffusers" },
+    { name = "transformers" },
+]
+kokoro = [
+    { name = "kokoro" },
+    { name = "soundfile" },
+]
+mlx = [
+    { name = "mlx-lm" },
+]
+whisper = [
+    { name = "mlx-whisper" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "accelerate", marker = "extra == 'diffusers'", specifier = ">=0.30" },
+    { name = "diffusers", marker = "extra == 'diffusers'", specifier = ">=0.30" },
+    { name = "fastapi", specifier = ">=0.110" },
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "kokoro", marker = "extra == 'kokoro'", specifier = ">=0.9" },
+    { name = "mlx-lm", marker = "extra == 'mlx'", specifier = ">=0.19" },
+    { name = "mlx-whisper", marker = "extra == 'whisper'", specifier = ">=0.4" },
+    { name = "pillow", specifier = ">=10.0" },
+    { name = "pydantic", specifier = ">=2.6" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "soundfile", marker = "extra == 'kokoro'", specifier = ">=0.12" },
+    { name = "transformers", marker = "extra == 'diffusers'", specifier = ">=4.40" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
+]
+provides-extras = ["dev", "mlx", "kokoro", "diffusers", "whisper"]
 
 [[package]]
 name = "zipp"

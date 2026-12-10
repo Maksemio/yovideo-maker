@@ -24,8 +24,11 @@ def _rss_gb() -> float:
 
 def bench_llm() -> dict:
     import os
+    from .hardware import probe as _probe_tier_ram
     from .providers import MLXLLMProvider
-    repo = os.environ.get("STUDIO_LLM_MODEL_ID", "mlx-community/Qwen3-8B-4bit")
+    _ram = _probe_tier_ram().total_ram_gb
+    _default = "mlx-community/Qwen3-4B-4bit" if _ram < 20 else "mlx-community/Qwen3-8B-4bit"
+    repo = os.environ.get("STUDIO_LLM_MODEL_ID", _default)
     p = MLXLLMProvider(model_id=repo)
     t0 = time.time()
     p._load()  # warm load (excluded from generation timing below)
@@ -41,7 +44,14 @@ def bench_llm() -> dict:
 
 
 def bench_image() -> dict:
+    import os
     from .providers import DiffusersImageProvider
+    if not os.environ.get("STUDIO_IMAGE_MODEL"):
+        # tier-aware default: never benchmark-download FLUX on small machines
+        from .hardware import probe as _pr
+        _ram = _pr().total_ram_gb
+        os.environ["STUDIO_IMAGE_MODEL"] = ("black-forest-labs/FLUX.2-klein-4B" if _ram >= 40
+                                            else "dreamlike-art/dreamlike-photoreal-2.0")
     out = Path("data/benchmarks/image_smoke.png")
     out.parent.mkdir(parents=True, exist_ok=True)
     p = DiffusersImageProvider()

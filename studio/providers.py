@@ -153,10 +153,20 @@ class OpenRouterProvider:
     id = "openrouter-free-dynamic"
     API = "https://openrouter.ai/api/v1/models"
 
-    def __init__(self, api_key: str | None = None, strict_free: bool = True, timeout: float = 20.0):
-        self.api_key = api_key or os.environ.get("STUDIO_OPENROUTER_KEY", "")
+    def __init__(self, api_key: str | None = None, strict_free: bool = True, timeout: float = 20.0,
+                 model_preference: str | None = None, store=None):
+        self.api_key = api_key or ""
+        if not self.api_key and store is not None:
+            try:
+                from .publishing import load_token
+                self.api_key = load_token(store, "openrouter-api-key") or ""
+            except Exception:
+                pass
+        if not self.api_key:
+            self.api_key = os.environ.get("STUDIO_OPENROUTER_KEY", "")
         self.strict_free = strict_free
         self.timeout = timeout
+        self.model_preference = model_preference
         self.last_models: list[dict] = []
 
     def fetch_free_models(self) -> list[dict]:
@@ -196,6 +206,10 @@ class OpenRouterProvider:
                  if (m.get("context_length") or 0) >= 32768 and m["id"] and ":free" in m["id"]]
         if not cands:
             raise ProviderUnavailable("No provably-free OpenRouter text model available right now.")
+        if self.model_preference:
+            for m in cands:
+                if m["id"] == self.model_preference:
+                    return m
         # Prefer general chat models over decider/rerank specialized ones.
         skip = ("decider", "rerank", "embed", "toolcall", "span-")
         cands.sort(key=lambda m: any(s in m["id"] for s in skip))
@@ -293,10 +307,12 @@ class ProceduralImageProvider:
         words = [w for w in prompt.replace("—", " ").split() if len(w) > 3][:4]
         text = " ".join(words).upper()[:42]
         try:
-            font = ImageFont.load_default(size=44)
+            from .fonts import caption_font
+            font = caption_font(max(28, height // 16))
         except Exception:
-            font = ImageFont.load_default()
-        draw.rectangle([40, height - 150, 46 + len(text) * 26, height - 60], fill=(0, 0, 0, 90))
+            font = ImageFont.load_default(size=44)
+        tw = draw.textlength(text, font=font) if text else 0
+        draw.rectangle([40, height - 150, 58 + tw + 18, height - 60], fill=(0, 0, 0, 90))
         draw.text((58, height - 138), text, fill=(255, 255, 255), font=font)
         img = img.filter(ImageFilter.GaussianBlur(radius=0.6))
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -682,8 +698,29 @@ def get_image_provider(store=None) -> object:
     return ProceduralImageProvider()
 
 
-def get_tts_provider(store=None) -> object:
+def get_tts_provider(store=None, brand: dict | None = None) -> object:
+    """Brand voice actually wired: 'kokoro:<voice>' / 'say:<voice>' / plain
+    kokoro-style code (contains '_') / plain macOS voice name. Rate from
+    brand.voice_rate. Falls back to env/benchmark auto-selection."""
     global _KOKORO_SINGLETON
+    brand = brand or {}
+    voice = str(brand.get("voice") or "").strip()
+    rate = int(brand.get("voice_rate") or 175)
+    if voice.startswith("kokoro:"):
+        v = voice.split(":", 1)[1]
+        key = f"kokoro:{v}"
+        if key not in _LLM_SINGLETONS:
+            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=v)
+        return _LLM_SINGLETONS[key]
+    if voice.startswith("say:"):
+        return MacSayTTSProvider(voice=voice.split(":", 1)[1], rate_wpm=rate)
+    if voice and "_" in voice and " " not in voice:
+        key = f"kokoro:{voice}"
+        if key not in _LLM_SINGLETONS:
+            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=voice)
+        return _LLM_SINGLETONS[key]
+    if voice and " " not in voice and voice[:1].isupper():
+        return MacSayTTSProvider(voice=voice, rate_wpm=rate)
     mode = os.environ.get("STUDIO_TTS_PROVIDER", "auto")
     if mode == "kokoro" or (mode == "auto" and _bench_ok(store, "kokoro-82m")):
         if _KOKORO_SINGLETON is None:
@@ -698,32 +735,57 @@ def get_tts_provider(store=None) -> object:
     return MockTTSProvider()
 
 
+def _openrouter(store=None, strict_free: bool = True):
+    pref = None
+    if store is not None:
+        try:
+            pref = store.feature("OPENROUTER_MODEL", "") or None
+        except Exception:
+            pass
+    return OpenRouterProvider(strict_free=strict_free, model_preference=pref, store=store)
+
+
+def _or_connected(store=None) -> bool:
+    if os.environ.get("STUDIO_OPENROUTER_KEY"):
+        return True
+    if store is not None:
+        try:
+            from .publishing import load_token
+            return bool(load_token(store, "openrouter-api-key"))
+        except Exception:
+            return False
+    return False
+
+
+def clear_llm_cache() -> None:
+    _LLM_SINGLETONS.clear()
+
+
 def get_llm_provider(strict_free: bool = True, store=None):
     """Singleton-cached: an MLX reload per call (the old per-scene bug) cost
     seconds + a catalogue fetch per scene. One instance per mode/model."""
     mode = os.environ.get("STUDIO_LLM_PROVIDER", "auto")
     if mode == "openrouter":
-        return _llm_cached(f"or:{strict_free}", lambda: OpenRouterProvider(strict_free=strict_free))
+        return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     if mode == "mlx":
         return _llm_cached("mlx:env", lambda: MLXLLMProvider())
     if mode == "template":
         return _llm_cached("template", TemplateLLM)
-    # auto: BRAIN_BOOST setting decides cloud-first vs local-first; default local-first.
     boost = "auto"
     if store is not None:
         try:
             boost = store.feature("BRAIN_BOOST", "auto")
         except Exception:
             pass
-    have_key = bool(os.environ.get("STUDIO_OPENROUTER_KEY")) and _installed("httpx")
+    have_key = _or_connected(store) and _installed("httpx")
     if boost == "cloud" and have_key:
-        return _llm_cached(f"or:{strict_free}", lambda: OpenRouterProvider(strict_free=strict_free))
+        return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     if _bench_ok(store, "mlx-qwen3-8b-4bit"):
         return _llm_cached("mlx:8b", lambda: MLXLLMProvider("mlx-community/Qwen3-8B-4bit"))
     if _bench_ok(store, "mlx-qwen3-4b-4bit"):
         return _llm_cached("mlx:4b", lambda: MLXLLMProvider("mlx-community/Qwen3-4B-4bit"))
     if boost != "local" and have_key:
-        return _llm_cached(f"or:{strict_free}", lambda: OpenRouterProvider(strict_free=strict_free))
+        return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     if _installed("mlx_lm"):
         return _llm_cached("mlx:env", lambda: MLXLLMProvider())
     return _llm_cached("template", TemplateLLM)

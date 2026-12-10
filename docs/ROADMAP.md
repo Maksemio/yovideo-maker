@@ -40,6 +40,18 @@
       autopilot retry semantics.
 - [x] **React frontend rebuild** — apps/web (Vite+React+TS, Lucide, SSE),
       all workspaces, wizard with tier downloads, resolution selector.
+- [x] **Deep-review fixes (persona audits)** — wizard state persistence,
+      brand/voice/resolution wiring, per-scene progress + ETA + stage history,
+      activity feed + macOS notifications, publish dedup + idempotent queue,
+      recovery dispatcher, cancellation, duration gate, quota pause.
+- [x] **Subtitles/music/voice v2** — bundled Inter Bold, pixel wrap, caption
+      modes/presets (auto+manual), voice wiring + preview, music variety
+      engine (5 moods, per-video seeds) + import library w/ provenance.
+- [x] **Connections simplified** — OpenRouter paste-key + model picker
+      (Keychain), YouTube loopback callback route, disconnects.
+- [x] **Themes/layouts** — 6 themes, 3 layouts (Sidebar/Topbar/Focus).
+- [x] **Tiers v2 + installer hardening** — Entry/Balanced/Professional/Studio
+      (≤16/24/32/48+ GB) single-source; persisted downloads w/ bench-check.
 - [ ] FLUX.2-klein-4B benchmark completion (background track; auto-promotes)
 - [ ] Tauri desktop packaging (optional, unsigned; web app is the product form)
 - [ ] Live YouTube upload verification (needs user's Google credentials)

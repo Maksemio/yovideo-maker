@@ -46,15 +46,49 @@ function Progress({ value }: { value: number }) {
 
 function Pill({ s }: { s: string }) { return <span className={`pill ${s}`}>{s}</span>; }
 
-function JobRow({ j, onEdit, onRetry }: { j: AnyObj; onEdit?: (id: string) => void; onRetry?: (id: string) => void }) {
-  const stage = j.checkpoint?.stage || '—';
+const STAGE_LABELS: Record<string, string> = {
+  research: 'Research', script: 'Script', storyboard: 'Storyboard', images: 'Visuals',
+  tts: 'Voice', stt_verify: 'Verify', render: 'Render', qc: 'Quality check', thumbnail: 'Thumbnail', done: 'Done',
+};
+
+function fmtDur(sec?: number | null): string {
+  if (sec == null || !isFinite(sec)) return '—';
+  const s = Math.round(sec);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60); const r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
+
+function JobRow({ j, onEdit, onRetry, onCancel, now, live }: { j: AnyObj; onEdit?: (id: string) => void; onRetry?: (id: string) => void; onCancel?: (id: string) => void; now?: number; live?: AnyObj }) {
+  const cp = j.checkpoint || {};
+  const stage = cp.stage || '—';
+  const stageLabel = STAGE_LABELS[stage] || stage;
+  const prog = live?.progress || cp.progress || {};
+  const done = prog.images_done ?? prog.tts_done ?? prog.render_done;
+  const total = prog.images_total ?? prog.tts_total ?? prog.render_total;
+  const pct = done != null && total ? Math.round((done / total) * 100) : null;
+  const elapsed = now && j.created_at ? Math.max(0, now / 1000 - j.created_at) : (live?.elapsed_sec ?? null);
+  const eta = live?.eta_sec ?? null;
+  const stale = now && j.updated_at ? (now / 1000 - j.updated_at) : 0;
   return (
     <div className="job">
       <div className="job-head"><strong>{j.payload?.topic || j.kind}</strong><Pill s={j.state} /></div>
-      <div className="muted small">stage: {stage} · attempts {j.attempts} · {fmtDate(j.created_at)}{j.error ? ` · ${j.error}` : ''}</div>
+      <div className="muted small">
+        {stageLabel} · attempts {j.attempts} · elapsed {fmtDur(elapsed)}
+        {eta != null ? ` · ≈${fmtDur(eta)} left` : ''}
+        {j.state === 'running' && stale > 90 ? ` · last update ${fmtDur(stale)} ago` : ''}
+        {j.error ? ` · ${j.error}` : ''}
+      </div>
+      {pct != null && (
+        <div style={{ marginTop: 6 }}>
+          <Progress value={pct} />
+          <div className="muted small">{done}/{total} scenes · {pct}%</div>
+        </div>
+      )}
       <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
         {onEdit && j.checkpoint?.script && <button className="btn small" onClick={() => onEdit(j.id)}>Edit script</button>}
-        {onRetry && (j.state === 'failed' || j.state === 'paused') && <button className="btn small" onClick={() => onRetry(j.id)}>Retry / resume</button>}
+        {onRetry && (j.state === 'failed' || j.state === 'paused' || j.state === 'queued') && <button className="btn small" onClick={() => onRetry(j.id)}>Retry / resume</button>}
+        {onCancel && j.state === 'running' && <button className="btn small danger" onClick={() => onCancel(j.id)}>Cancel</button>}
       </div>
     </div>
   );
@@ -73,6 +107,9 @@ export default function App() {
   const [editingJob, setEditingJob] = useState<string>('');
   const [scenes, setScenes] = useState<AnyObj[]>([]);
   const [wizardStep, setWizardStep] = useState(0);
+  const [liveJobs, setLiveJobs] = useState<Record<string, AnyObj>>({});
+  const [now, setNow] = useState(Date.now());
+  const [layout, setLayout] = useState(localStorage.getItem('studio-layout') || 'sidebar');
 
   useEffect(() => {
     const h = (e: any) => {
@@ -97,20 +134,31 @@ export default function App() {
 
   useEffect(() => { refresh(); }, [refresh, view, tick]);
 
-  // SSE for live job updates with polling fallback
+  // SSE for live job updates with polling fallback; payload actually used now
   useEffect(() => {
     let es: EventSource | null = null;
     try {
       es = new EventSource('/api/events/stream');
-      es.onmessage = () => setTick(t => t + 1);
+      es.onmessage = ev => {
+        try {
+          const data = JSON.parse(ev.data);
+          const map: Record<string, AnyObj> = {};
+          (data.jobs || []).forEach((j: AnyObj) => { map[j.id] = j; });
+          setLiveJobs(map);
+        } catch { /* ignore */ }
+        setTick(t => t + 1);
+      };
     } catch { /* poll fallback below */ }
-    const iv = setInterval(() => setTick(t => t + 1), 10000);
-    return () => { es?.close(); clearInterval(iv); };
+    const iv = setInterval(() => { setTick(t => t + 1); setNow(Date.now()); }, 10000);
+    const iv1 = setInterval(() => setNow(Date.now()), 1000);
+    return () => { es?.close(); clearInterval(iv); clearInterval(iv1); };
   }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = localStorage.getItem('studio-theme') || 'deep-dark';
-  }, []);
+    document.documentElement.dataset.layout = layout;
+    localStorage.setItem('studio-layout', layout);
+  }, [layout]);
 
   const setFeature = async (key: string, value: string) => {
     try {
@@ -152,7 +200,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="logo"><Play size={20} fill="currentColor" /></div>
-          <div className="bt"><strong>Studio</strong><span>Autonomous YouTube</span></div>
+          <div className="bt"><strong>YoVideo Maker</strong><span>Autonomous YouTube Studio</span></div>
         </div>
         <nav aria-label="Primary">
           {navItems.map(n => (
@@ -178,20 +226,20 @@ export default function App() {
       </aside>
 
       <main>
-        {view === 'overview' && <Overview go={go} hardware={hardware} jobs={jobs} videos={videos} features={features} onEdit={openScript} onRetry={retryJob} />}
+        {view === 'overview' && <Overview go={go} hardware={hardware} jobs={jobs} videos={videos} features={features} onEdit={openScript} onRetry={retryJob} now={now} liveJobs={liveJobs} />}
         {view === 'wizard' && <Wizard step={wizardStep} setStep={setWizardStep} channelId={channelId} channels={channels} refresh={refresh} go={go} />}
         {view === 'studio' && <Studio channelId={channelId} go={go} />}
         {view === 'queue' && (
-          <QueueView jobs={jobs} onEdit={openScript} onRetry={retryJob} editingJob={editingJob} scenes={scenes} setScenes={setScenes} refresh={refresh} />
+          <QueueView jobs={jobs} onEdit={openScript} onRetry={retryJob} editingJob={editingJob} scenes={scenes} setScenes={setScenes} refresh={refresh} now={now} liveJobs={liveJobs} />
         )}
         {view === 'research' && <Research channelId={channelId} />}
-        {view === 'autopilot' && <Autopilot features={features} setFeature={setFeature} refresh={refresh} />}
+        {view === 'autopilot' && <Autopilot features={features} setFeature={setFeature} refresh={refresh} channelId={channelId} />}
         {view === 'videos' && <Library videos={videos} refresh={refresh} />}
         {view === 'analytics' && <Analytics />}
         {view === 'strategy' && <Strategy channelId={channelId} />}
         {view === 'models' && <Models />}
         {view === 'health' && <Health go={go} onRetry={retryJob} />}
-        {view === 'settings' && <Settings channels={channels} channelId={channelId} features={features} setFeature={setFeature} refresh={refresh} />}
+        {view === 'settings' && <Settings channels={channels} channelId={channelId} features={features} setFeature={setFeature} refresh={refresh} layout={layout} setLayout={setLayout} />}
       </main>
 
       <div className="toastbox" aria-live="polite">
@@ -202,7 +250,7 @@ export default function App() {
 }
 
 /* ================= Overview ================= */
-function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry }: any) {
+function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, liveJobs }: any) {
   const done = videos.filter((v: any) => v.status === 'rendered_qc_pass').length;
   const failed = jobs.filter((j: any) => j.state === 'failed');
   const bw = videos.filter((v: any) => v.metadata?.stt_verify?.mode === 'mlx-whisper').length;
@@ -233,7 +281,7 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry }: any
       {(failed.length > 0) && (
         <div className="panel" style={{ borderColor: 'var(--bad)' }}>
           <h2><AlertTriangle size={16} style={{ verticalAlign: -2 }} /> Needs attention</h2>
-          {failed.slice(0, 3).map((j: any) => <JobRow key={j.id} j={j} onRetry={onRetry} />)}
+          {failed.slice(0, 3).map((j: any) => <JobRow key={j.id} j={j} onRetry={onRetry} now={now} live={liveJobs?.[j.id]} />)}
           <button className="btn small" onClick={() => go('health')}>Open System Health</button>
         </div>
       )}
@@ -245,10 +293,26 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry }: any
         <div className="muted small">QC scores of rendered videos</div>
       </div>
       <div className="panel"><h2>Recent jobs</h2>
-        {jobs.slice(0, 5).map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} />)}
+        {jobs.slice(0, 5).map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} now={now} live={liveJobs?.[j.id]} onCancel={async (id: string) => { await post(`/api/jobs/${id}/cancel`); toast('Job cancelled', 'info'); }} />)}
         {jobs.length === 0 && <EmptyState icon={Clapperboard} text="No jobs yet — produce your first video in AI Studio." action={() => go('studio')} actionLabel="Open AI Studio" />}
       </div>
+      <ActivityFeed />
     </section>
+  );
+}
+
+function ActivityFeed() {
+  const [events, setEvents] = useState<any[]>([]);
+  useEffect(() => { get('/api/activity?limit=30').then(setEvents).catch(() => {}); }, []);
+  return (
+    <div className="panel"><h2>Activity</h2>
+      {events.length === 0 && <p className="muted small">Nothing yet — productions, publishes, failures and autopilot cycles will appear here.</p>}
+      {events.map((e: any) => (
+        <p key={e.id} className="small" style={{ margin: '4px 0' }}>
+          <span className="muted">{fmtDate(e.created_at)}</span> · <strong>{e.kind}</strong> · {e.message}
+        </p>
+      ))}
+    </div>
   );
 }
 
@@ -267,6 +331,17 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   const [tierData, setTierData] = useState<any>(null);
   const [dlJobs, setDlJobs] = useState<any[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
+  // Controlled wizard state: survives step unmount/remount (old FormData read
+  // at save time saw only the last step and silently discarded earlier answers).
+  const existing = channels.find((c: any) => c.id === channelId) || channels[0];
+  const [form, setForm] = useState<any>({
+    name: existing?.name || '', niche: existing?.niche || '', language: existing?.language || 'en',
+    resolution: existing?.brand_json?.output_resolution || '1280x720',
+    visual_style: existing?.brand_json?.visual_style || '', voice: existing?.brand_json?.voice || '',
+    palette: existing?.brand_json?.palette || '',
+    autopilot: false, autoupload: true, visibility: 'private', strict: true,
+  });
+  const set = (k: string, v: any) => setForm((prev: any) => ({ ...prev, [k]: v }));
   const formRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
@@ -280,25 +355,23 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   }, []);
 
   const saveAll = async (finish: boolean) => {
-    const f = formRef.current; if (!f) return;
-    const fd = new FormData(f);
-    const brand = { visual_style: fd.get('visual_style'), voice: fd.get('voice'), palette: fd.get('palette'),
-                    output_resolution: fd.get('resolution') };
+    const brand = { visual_style: form.visual_style, voice: form.voice, palette: form.palette,
+                    output_resolution: form.resolution };
     let chId = channelId || channels[0]?.id;
     if (chId) {
-      await patch(`/api/channels/${chId}`, { name: fd.get('name') || undefined, niche: fd.get('niche') || undefined,
-        language: fd.get('language') || undefined, brand });
+      await patch(`/api/channels/${chId}`, { name: form.name || undefined, niche: form.niche || undefined,
+        language: form.language || undefined, brand });
     } else {
-      const ch = await post('/api/channels', { name: fd.get('name') || 'My Channel', niche: fd.get('niche') || '', language: fd.get('language') || 'en' });
+      const ch = await post('/api/channels', { name: form.name || 'My Channel', niche: form.niche || '', language: form.language || 'en' });
       chId = ch.id;
       await patch(`/api/channels/${ch.id}`, { brand });
     }
-    await post('/api/features', { key: 'AUTOPILOT_ENABLED', value: fd.get('autopilot') ? '1' : '0' });
-    await post('/api/features', { key: 'AUTO_UPLOAD', value: fd.get('autoupload') ? '1' : '0' });
-    await post('/api/features', { key: 'VISIBILITY', value: String(fd.get('visibility') || 'private') });
-    await post('/api/settings', { strict_free_mode: !!fd.get('strict') });
+    await post('/api/features', { key: 'AUTOPILOT_ENABLED', value: form.autopilot ? '1' : '0' });
+    await post('/api/features', { key: 'AUTO_UPLOAD', value: form.autoupload ? '1' : '0' });
+    await post('/api/features', { key: 'VISIBILITY', value: String(form.visibility || 'private') });
+    await post('/api/settings', { strict_free_mode: !!form.strict });
     await post('/api/schedules', { channel_id: chId, kind: 'research', config: { interval_hours: 24 }, enabled: true });
-    await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!fd.get('autopilot') });
+    await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!form.autopilot });
     if (finish) { await post('/api/wizard/complete'); toast('Setup saved — welcome to the studio'); go('overview'); }
     else toast('Saved');
     refresh();
@@ -316,11 +389,11 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
       <form ref={formRef} className="panel form" onSubmit={e => e.preventDefault()}>
         {step === 0 && (<>
           <h2>Channel</h2>
-          <label className="fl">Channel name<input name="name" placeholder="My Channel" /></label>
-          <label className="fl">Niche<input name="niche" placeholder="science explained" /></label>
-          <label className="fl">Language<input name="language" defaultValue="en" /></label>
+          <label className="fl">Channel name<input value={form.name} onChange={e => set('name', e.target.value)} placeholder="My Channel" /></label>
+          <label className="fl">Niche — what your channel is about<input value={form.niche} onChange={e => set('niche', e.target.value)} placeholder="science explained" /></label>
+          <label className="fl">Language<input value={form.language} onChange={e => set('language', e.target.value)} placeholder="en" /></label>
           <label className="fl">Output resolution
-            <select name="resolution" defaultValue="1280x720">
+            <select value={form.resolution} onChange={e => set('resolution', e.target.value)}>
               <option value="1280x720">720p (1280×720)</option><option value="1920x1080">1080p (1920×1080)</option>
               <option value="2560x1440">1440p (2560×1440)</option><option value="3840x2160">4K (3840×2160)</option>
             </select></label>
@@ -351,17 +424,26 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
         </>)}
         {step === 2 && (<>
           <h2>Brand &amp; voice</h2>
-          <label className="fl">Visual style bible<input name="visual_style" placeholder="cinematic digital illustration, warm palette" /></label>
-          <label className="fl">Voice<input name="voice" placeholder="af_heart (Kokoro)" /></label>
-          <label className="fl">Palette<input name="palette" placeholder="#5b8cff, #ffb86b" /></label>
+          <label className="fl">Visual style bible<input value={form.visual_style} onChange={e => set('visual_style', e.target.value)} placeholder="cinematic digital illustration, warm palette" /></label>
+          <label className="fl">Voice
+            <select value={form.voice} onChange={e => set('voice', e.target.value)}>
+              <option value="">Auto (best available)</option>
+              <option value="kokoro:af_heart">Kokoro — warm female (af_heart)</option>
+              <option value="kokoro:am_adam">Kokoro — male (am_adam)</option>
+              <option value="kokoro:bf_emma">Kokoro — British female (bf_emma)</option>
+              <option value="kokoro:bm_george">Kokoro — British male (bm_george)</option>
+              <option value="say:Samantha">macOS Samantha</option>
+              <option value="say:Daniel">macOS Daniel (British)</option>
+            </select></label>
+          <label className="fl">Palette<input value={form.palette} onChange={e => set('palette', e.target.value)} placeholder="#5b8cff, #ffb86b" /></label>
         </>)}
         {step === 3 && (<>
           <h2>Autonomy &amp; publishing</h2>
-          <label className="fl check"><input type="checkbox" name="autopilot" /> Enable Autopilot scheduler</label>
-          <label className="fl check"><input type="checkbox" name="autoupload" defaultChecked /> Auto-upload when YouTube connected (QC must pass)</label>
+          <label className="fl check"><input type="checkbox" checked={form.autopilot} onChange={e => set('autopilot', e.target.checked)} /> Enable Autopilot scheduler</label>
+          <label className="fl check"><input type="checkbox" checked={form.autoupload} onChange={e => set('autoupload', e.target.checked)} /> Auto-upload when YouTube connected (QC must pass)</label>
           <label className="fl">Visibility after upload
-            <select name="visibility" defaultValue="private"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
-          <label className="fl check"><input type="checkbox" name="strict" defaultChecked /> STRICT_FREE_MODE — verified-free/local only</label>
+            <select value={form.visibility} onChange={e => set('visibility', e.target.value)}><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+          <label className="fl check"><input type="checkbox" checked={form.strict} onChange={e => set('strict', e.target.checked)} /> STRICT_FREE_MODE — verified-free/local only</label>
           <p className="muted small">YouTube/OpenRouter connect later in Settings. Skipping is fine.</p>
         </>)}
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
@@ -390,7 +472,11 @@ function Studio({ channelId, go }: any) {
         const f = new FormData(e.currentTarget as HTMLFormElement);
         try {
           const r = await post('/api/produce', { topic: f.get('topic'), niche: f.get('niche') || null, channel_id: channelId || null,
-            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '1280x720'), force: !!(f as any).force?.checked });
+            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '1280x720'),
+            force: f.get('force') === 'on',
+            captions: { mode: String(f.get('caption_mode') || 'burned'), preset: String(f.get('caption_preset') || 'classic') },
+            music: { mood: String(f.get('music_mood') || 'calm'), mode: String(f.get('music_mood') || 'calm') === 'off' ? 'off' : 'generated' },
+            voice: String(f.get('voice') || '') || undefined });
           setMsg(`Job ${r.job_id} queued.`); toast('Production queued'); go('queue');
         } catch (err: any) { setMsg('Error: ' + err.message); toast(err.message, 'err'); }
         setBusy(false);
@@ -404,6 +490,27 @@ function Studio({ channelId, go }: any) {
             <option value="2560x1440">1440p</option><option value="3840x2160">4K</option>
           </select></label>
         <label className="fl check"><input type="checkbox" name="force" /> Force even if idea score is weak</label>
+        <label className="fl">Captions
+          <select name="caption_mode" defaultValue="burned">
+            <option value="burned">Burned-in (recommended)</option><option value="soft">Soft track only</option>
+            <option value="both">Both</option><option value="off">Off</option>
+          </select></label>
+        <label className="fl">Caption style
+          <select name="caption_preset" defaultValue="classic">
+            <option value="classic">Classic box</option><option value="pop">Bold pop (highlight)</option>
+            <option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option>
+          </select></label>
+        <label className="fl">Voice (this video)
+          <select name="voice" defaultValue="">
+            <option value="">Channel default / auto</option>
+            <option value="kokoro:af_heart">Kokoro warm female</option><option value="kokoro:am_adam">Kokoro male</option>
+            <option value="kokoro:bf_emma">Kokoro British female</option><option value="say:Samantha">macOS Samantha</option>
+          </select></label>
+        <label className="fl">Music mood
+          <select name="music_mood" defaultValue="calm">
+            <option value="calm">Calm</option><option value="upbeat">Upbeat</option><option value="cinematic">Cinematic</option>
+            <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="off">No music</option>
+          </select></label>
         <button className="btn primary" type="submit" disabled={busy}>{busy ? 'Queuing…' : <><Zap size={16} /> Produce video</>}</button>
         <p className="muted">{msg}</p>
       </form>
@@ -420,21 +527,48 @@ function Studio({ channelId, go }: any) {
 }
 
 /* ================= Queue ================= */
-function QueueView({ jobs, onEdit, onRetry, editingJob, scenes, setScenes, refresh }: any) {
+function QueueView({ jobs, onEdit, onRetry, editingJob, scenes, setScenes, refresh, now, liveJobs }: any) {
   const save = async () => {
-    await post(`/api/jobs/${editingJob}/script`, { scenes });
-    toast('Script saved — downstream stages re-queued'); refresh();
+    try {
+      const r = await post(`/api/jobs/${editingJob}/script`, { scenes });
+      toast(`Script saved — kept ${r.kept_images} images / ${r.kept_audio} voices, re-rendering the rest`);
+    } catch (e: any) { toast(e.message, 'err'); return; }
+    refresh();
   };
   const regen = async (idx: number) => {
-    try { const r = await api(`/api/jobs/${editingJob}/scenes/${idx}/regen-image`, { method: 'POST' }); toast(`Scene ${idx} image regenerated (${r.provider})`); }
+    try { const r = await api(`/api/jobs/${editingJob}/scenes/${idx}/regen-image`, { method: 'POST' }); toast(`Scene ${idx} image regenerated (${r.provider}) — re-rendering`); }
     catch (e: any) { toast(e.message, 'err'); }
   };
+  const regenAudio = async (idx: number) => {
+    try { const r = await api(`/api/jobs/${editingJob}/scenes/${idx}/regen-audio`, { method: 'POST' }); toast(`Scene ${idx} voice regenerated (${r.provider}) — re-rendering`); }
+    catch (e: any) { toast(e.message, 'err'); }
+  };
+  const running = jobs.find((j: any) => j.state === 'running');
+  const curJob = running || jobs[0];
+  const stageIdx = curJob ? ['research', 'script', 'storyboard', 'images', 'tts', 'stt_verify', 'render', 'qc', 'thumbnail', 'done'].indexOf(curJob.checkpoint?.stage || '') : -1;
+  const stepDefs = ['Research', 'Script', 'Storyboard', 'Visuals', 'Voice', 'Verify', 'Render', 'QC', 'Thumbnail', 'Done'];
+  const editingVideoId = jobs.find((j: any) => j.id === editingJob)?.checkpoint?.video_id;
   return (
     <section>
       <h1>Production Queue</h1>
       <p className="muted">Durable, checkpointed jobs. Crash/sleep resumes — never restarts, never duplicates.</p>
+      {curJob && (
+        <div className="panel">
+          <h2>Now producing: {curJob.payload?.topic || curJob.kind}</h2>
+          <div className="pipeline">
+            {stepDefs.map((s, i) => (
+              <React.Fragment key={s}>
+                <span className={`step ${i === stageIdx ? 'on' : ''} ${i < stageIdx ? 'done' : ''}`}>{i < stageIdx ? '✓ ' : ''}{s}</span>
+                {i < stepDefs.length - 1 && <ChevronRight size={14} color="var(--faint)" />}
+              </React.Fragment>
+            ))}
+          </div>
+          <p className="muted small">{STAGE_LABELS[curJob.checkpoint?.stage || ''] || curJob.state}
+            {liveJobs?.[curJob.id]?.eta_sec != null ? ` · ≈${fmtDur(liveJobs[curJob.id].eta_sec)} left` : ''}</p>
+        </div>
+      )}
       <div className="master">
-        <div>{jobs.map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} />)}
+        <div>{jobs.map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} now={now} live={liveJobs?.[j.id]} onCancel={async (id: string) => { await post(`/api/jobs/${id}/cancel`); toast('Job cancelled', 'info'); refresh(); }} />)}
           {jobs.length === 0 && <EmptyState icon={Layers} text="No jobs yet." />}</div>
         <div>
           {editingJob ? (
@@ -444,9 +578,16 @@ function QueueView({ jobs, onEdit, onRetry, editingJob, scenes, setScenes, refre
               {scenes.map((s: any, i: number) => (
                 <div className="job" key={i}>
                   <strong>Scene {i} — {s.section || ''}</strong>
+                  {editingVideoId && <div style={{ marginTop: 6 }}><img src={`/media/${editingVideoId}/scene_${i}.png`} alt="" style={{ width: '100%', borderRadius: 8 }} onError={(e: any) => { e.currentTarget.style.display = 'none'; }} /></div>}
                   <textarea rows={3} style={{ width: '100%', marginTop: 8 }} value={s.narration}
                     onChange={e => setScenes((prev: any[]) => prev.map((x, xi) => xi === i ? { ...x, narration: e.target.value } : x))} />
-                  <button className="btn small" type="button" onClick={() => regen(i)}><RefreshCw size={14} /> Regenerate image</button>
+                  <textarea rows={2} style={{ width: '100%', marginTop: 6 }} value={s.visual_brief || ''} placeholder="Visual brief (what the image should show)"
+                    onChange={e => setScenes((prev: any[]) => prev.map((x, xi) => xi === i ? { ...x, visual_brief: e.target.value } : x))} />
+                  <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                    <button className="btn small" type="button" onClick={() => regen(i)}><RefreshCw size={14} /> Regenerate image</button>
+                    <button className="btn small" type="button" onClick={() => regenAudio(i)}><Play size={14} /> Regenerate voice</button>
+                    <span className="muted small">{(s.narration || '').trim().split(/\s+/).filter(Boolean).length} words</span>
+                  </div>
                 </div>
               ))}
               <button className="btn primary" onClick={save}><Save size={15} /> Save script &amp; re-queue</button>
@@ -566,7 +707,7 @@ function Research({ channelId }: any) {
 }
 
 /* ================= Autopilot ================= */
-function Autopilot({ features, setFeature, refresh }: any) {
+function Autopilot({ features, setFeature, refresh, channelId }: any) {
   const [scheds, setScheds] = useState<any[]>([]);
   const [msg, setMsg] = useState('');
   const load = useCallback(async () => setScheds(await get('/api/schedules').catch(() => [])), []);
@@ -605,7 +746,7 @@ function Autopilot({ features, setFeature, refresh }: any) {
         <label className="fl">Cycle kind<select id="schedKind"><option value="research">Research (poll competitors)</option><option value="production">Production (best queued idea)</option><option value="snapshots">Snapshots (learning)</option></select></label>
         <label className="fl">Interval (hours)<input id="schedHours" type="number" defaultValue={48} min={1} /></label>
         <button className="btn primary" onClick={async () => {
-          await post('/api/schedules', { kind: (document.getElementById('schedKind') as HTMLSelectElement).value, config: { interval_hours: parseFloat((document.getElementById('schedHours') as HTMLInputElement).value || '48') }, enabled: true });
+          await post('/api/schedules', { channel_id: channelId || null, kind: (document.getElementById('schedKind') as HTMLSelectElement).value, config: { interval_hours: parseFloat((document.getElementById('schedHours') as HTMLInputElement).value || '48') }, enabled: true });
           load(); toast('Schedule saved');
         }}>Save schedule</button>
         {scheds.map((s: any) => (
@@ -639,8 +780,16 @@ function Library({ videos, refresh }: any) {
           {(detail.metadata?.qc?.checks || []).map((c: any, i: number) => (
             <p key={i} className="small">{c.pass ? '✅' : '❌'} {c.name} — {c.detail}</p>
           ))}
+          <h3>Why it did / didn't pass</h3>
+          <p className="small">Fact-check flags: {(detail.metadata?.factcheck?.flags || []).length} · STT mode: {detail.metadata?.stt_verify?.mode || '—'} · Duration check: {detail.metadata?.duration_check ? `${detail.metadata.duration_check.words} words (ratio ${detail.metadata.duration_check.ratio})` : '—'}</p>
+          <h3>Publish packaging</h3>
+          <p className="small"><strong>Title:</strong> {detail.title || detail.topic}</p>
+          {(detail.metadata?.title_options || []).map((t: string, i: number) => <p key={i} className="small muted">alt {i + 1}: {t}</p>)}
+          <pre className="report">{detail.metadata?.description || ''}</pre>
+          <button className="btn small" type="button" onClick={async () => { try { await navigator.clipboard.writeText(detail.metadata?.description || ''); toast('Description copied'); } catch { toast('Copy failed — select the text manually', 'err'); } }}>Copy description</button>{' '}
+          <a className="btn small" href={`/media/${detail.id}/subs.ass`} download>Download subtitles (.ass)</a>
           <h3>Providers</h3>
-          <pre className="small">{JSON.stringify(detail.metadata?.providers, null, 2)}</pre>
+          <p className="small">{JSON.stringify(detail.metadata?.providers || {})}</p>
           <h3>Chapters</h3>
           {(detail.metadata?.chapters || []).map((c: any, i: number) => <p key={i} className="small">{c.start_sec}s — {c.title}</p>)}
           <button className="btn small" onClick={() => setDetail(null)}>Close detail</button>
@@ -651,15 +800,24 @@ function Library({ videos, refresh }: any) {
           <div className="video-card" key={v.id}>
             {v.thumbnail_path && <img src={`/media/${v.id}/thumbnail.png`} alt="" />}
             {(v.metadata?.thumbnails?.length > 1) && (
-              <div className="thumbs">{v.metadata.thumbnails.slice(1).map((t: string, i: number) => <img key={i} src={`/media/${v.id}/thumbnail.png`} alt="" />)}</div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                {v.metadata.thumbnails.map((t: string, i: number) => (
+                  <button key={i} type="button" className="btn small ghost" title={`Use thumbnail ${i + 1}`}
+                    onClick={async () => { await post(`/api/videos/${v.id}/thumbnail`, { index: i }); toast(`Thumbnail ${i + 1} selected`); refresh(); }}>
+                    <img src={`/media/${v.id}/thumbnail_${i}.png`} alt="" style={{ width: 96, borderRadius: 6 }} />
+                  </button>
+                ))}
+              </div>
             )}
             <h3 style={{ marginTop: 12 }}>{v.title || v.topic}</h3>
             <div className="muted small">{v.status}{v.quality_score != null ? ` · QC ${v.quality_score}` : ''}{v.duration_sec ? ` · ${Math.round(v.duration_sec)}s` : ''}</div>
-            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider})</div>}
+            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider}){pubs[v.id].url ? <> · <a href={pubs[v.id].url} target="_blank" rel="noopener">watch ↗</a></> : ''}</div>}
             {v.path && <video controls preload="metadata" src={`/media/${v.id}/final.mp4`} />}
             <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
               <button className="btn small" onClick={() => setDetail(v)}>Detail &amp; QC</button>
-              {v.path && <button className="btn small primary" onClick={async () => { const r = await post(`/api/publish/${v.id}`); toast(`Publish: ${r.status}`); refresh(); }}>Publish / export</button>}
+              {v.path && <a className="btn small" href={`/media/${v.id}/final.mp4`} download>Download MP4</a>}
+              <a className="btn small" href={`/media/${v.id}/subs.ass`} download>Subtitles</a>
+              {v.path && <button className="btn small primary" onClick={async () => { const r = await post(`/api/publish/${v.id}`); toast(r.status === 'already_published' ? 'Already published' : `Publish: ${r.status}${r.url ? ' — ' + r.url : ''}`); refresh(); }}>Publish / export</button>}
             </div>
           </div>
         ))}
@@ -815,10 +973,15 @@ function Health({ go, onRetry }: any) {
 }
 
 /* ================= Settings ================= */
-function Settings({ channels, channelId, features, setFeature, refresh }: any) {
+function Settings({ channels, channelId, features, setFeature, refresh, layout, setLayout }: any) {
   const ch = channels.find((c: any) => c.id === channelId) || channels[0];
   const [ytStatus, setYtStatus] = useState('');
-  useEffect(() => { get('/api/youtube/status').then(s => setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.')).catch(() => {}); }, []);
+  const [orStatus, setOrStatus] = useState<any>(null);
+  const [orModels, setOrModels] = useState<any[]>([]);
+  const loadOr = useCallback(async () => {
+    setOrStatus(await get('/api/openrouter/status').catch(() => null));
+  }, []);
+  useEffect(() => { get('/api/youtube/status').then(s => setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.')).catch(() => {}); loadOr(); }, [loadOr]);
   const theme = localStorage.getItem('studio-theme') || 'deep-dark';
   return (
     <section>
@@ -827,8 +990,11 @@ function Settings({ channels, channelId, features, setFeature, refresh }: any) {
         e.preventDefault();
         if (!ch) return;
         const f = new FormData(e.currentTarget as HTMLFormElement);
+        const prevBrand = ch?.brand_json || {};
         await patch(`/api/channels/${ch.id}`, { name: f.get('name'), niche: f.get('niche'), language: f.get('language'),
-          brand: { visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette') } });
+          brand: { ...prevBrand, visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette'),
+                   captions: { mode: f.get('caption_mode'), preset: f.get('caption_preset') },
+                   music: { mood: f.get('music_mood'), mode: f.get('music_mood') === 'off' ? 'off' : 'generated' } } });
         toast('Channel saved'); refresh();
       }}>
         <h2>Channel identity</h2>
@@ -836,8 +1002,27 @@ function Settings({ channels, channelId, features, setFeature, refresh }: any) {
         <label className="fl">Niche<input name="niche" defaultValue={ch?.niche || ''} /></label>
         <label className="fl">Language<input name="language" defaultValue={ch?.language || 'en'} /></label>
         <label className="fl">Visual style bible<input name="visual_style" defaultValue={ch?.brand_json?.visual_style || ''} /></label>
-        <label className="fl">Voice<input name="voice" defaultValue={ch?.brand_json?.voice || ''} /></label>
+        <label className="fl">Voice
+          <select name="voice" defaultValue={ch?.brand_json?.voice || ''}>
+            <option value="">Auto (best available)</option>
+            <option value="kokoro:af_heart">Kokoro — warm female</option><option value="kokoro:am_adam">Kokoro — male</option>
+            <option value="kokoro:bf_emma">Kokoro — British female</option><option value="kokoro:bm_george">Kokoro — British male</option>
+            <option value="say:Samantha">macOS Samantha</option><option value="say:Daniel">macOS Daniel</option>
+          </select></label>
         <label className="fl">Palette<input name="palette" defaultValue={ch?.brand_json?.palette || ''} /></label>
+        <label className="fl">Caption mode (channel default)
+          <select name="caption_mode" defaultValue={ch?.brand_json?.captions?.mode || 'burned'}>
+            <option value="burned">Burned-in</option><option value="soft">Soft track only</option><option value="both">Both</option><option value="off">Off</option>
+          </select></label>
+        <label className="fl">Caption style
+          <select name="caption_preset" defaultValue={ch?.brand_json?.captions?.preset || 'classic'}>
+            <option value="classic">Classic box</option><option value="pop">Bold pop</option><option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option>
+          </select></label>
+        <label className="fl">Music mood (channel default)
+          <select name="music_mood" defaultValue={ch?.brand_json?.music?.mood || 'calm'}>
+            <option value="calm">Calm</option><option value="upbeat">Upbeat</option><option value="cinematic">Cinematic</option>
+            <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="off">No music</option>
+          </select></label>
         <label className="fl check"><input type="checkbox" defaultChecked={!!ch?.locked}
           onChange={async e => { if (ch) { await patch(`/api/channels/${ch.id}`, { locked: e.target.checked }); toast(e.target.checked ? 'Niche locked' : 'Niche unlocked', 'info'); refresh(); } }} /> Lock niche (Autopilot rejects off-niche topics)</label>
         <button className="btn primary" type="submit"><Save size={15} /> Save channel</button>
@@ -856,7 +1041,11 @@ function Settings({ channels, channelId, features, setFeature, refresh }: any) {
       <div className="panel form">
         <h2>Appearance &amp; safety</h2>
         <label className="fl">Theme<select defaultValue={theme} onChange={e => { localStorage.setItem('studio-theme', e.target.value); document.documentElement.dataset.theme = e.target.value; }}>
-          <option value="deep-dark">Deep Dark</option><option value="clean-light">Clean Light</option></select></label>
+          <option value="deep-dark">Deep Dark</option><option value="clean-light">Clean Light (Porcelain)</option>
+          <option value="graphite">Graphite</option><option value="midnight">Midnight</option>
+          <option value="sage">Sage Minimal</option><option value="mono">Mono (true black)</option></select></label>
+        <label className="fl">Layout<select value={layout || 'sidebar'} onChange={e => setLayout?.(e.target.value)}>
+          <option value="sidebar">Sidebar Classic</option><option value="topbar">Topbar Minimal</option><option value="focus">Focus Theater</option></select></label>
         <label className="fl check"><input type="checkbox" checked={!!features.STRICT_FREE_MODE} onChange={e => setFeature('STRICT_FREE_MODE', e.target.checked ? '1' : '0')} /> STRICT_FREE_MODE — verified-free/local only</label>
         <label className="fl check"><input type="checkbox" checked={features.DEV_TOKEN_FILE === '1'} onChange={e => setFeature('DEV_TOKEN_FILE', e.target.checked ? '1' : '0')} /> Allow dev token file fallback (0600) if Keychain unavailable</label>
       </div>
@@ -880,11 +1069,38 @@ function Settings({ channels, channelId, features, setFeature, refresh }: any) {
           catch (e: any) { toast(e.message, 'err'); }
         }}>3 · Finish connecting</button>
         <p className="muted small">{ytStatus}</p>
+        <button className="btn small danger" type="button" onClick={async () => { await post('/api/youtube/disconnect'); toast('YouTube disconnected', 'info'); }}>Disconnect YouTube</button>
       </div>
 
       <div className="panel form">
         <h2>OpenRouter brain boost (optional)</h2>
-        <p className="muted small">Set <code>STUDIO_OPENROUTER_KEY</code> in your shell env. Free models (e.g. Gemma 4 31B free) are fetched live and used per the Brain toggle; MLX remains default + fallback.</p>
+        <p className="muted small">Paste a free-tier OpenRouter key — stored in your macOS Keychain, never in the repo — then pick a model. Local MLX stays the default brain; cloud boosts planning/scripts/prompts when enabled in Autopilot.</p>
+        <label className="fl">API key<input id="orKey" type="password" placeholder="sk-or-…" autoComplete="off" /></label>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn primary" type="button" onClick={async () => {
+            try {
+              const key = (document.getElementById('orKey') as HTMLInputElement).value;
+              await post('/api/openrouter/connect', { api_key: key });
+              toast('OpenRouter connected'); loadOr();
+              const ms = await get('/api/openrouter/free-models').catch(() => []);
+              setOrModels(ms.filter((m: any) => (m.context_length || 0) >= 32768));
+            } catch (e: any) { toast(e.message, 'err'); }
+          }}>Connect key</button>
+          <button className="btn" type="button" onClick={async () => {
+            const ms = await get('/api/openrouter/free-models').catch(() => []);
+            setOrModels(ms.filter((m: any) => (m.context_length || 0) >= 32768));
+            toast(`${ms.length} free models in catalogue`);
+          }}>Load free models</button>
+        </div>
+        {orModels.length > 0 && (
+          <label className="fl">Brain model (free)
+            <select defaultValue={orStatus?.model || ''} onChange={async e => { await post('/api/openrouter/model', { model_id: e.target.value }); toast('Brain model set: ' + e.target.value); }}>
+              <option value="">Auto (best available free)</option>
+              {orModels.map((m: any) => <option key={m.id} value={m.id}>{m.name || m.id} · {m.context_length ?? '?'} ctx</option>)}
+            </select></label>
+        )}
+        <p className="muted small">{orStatus ? (orStatus.connected ? `✅ Connected (${orStatus.source})${orStatus.model ? ' · model: ' + orStatus.model : ''}` : 'Not connected — local brain only.') : ''}</p>
+        <button className="btn small danger" type="button" onClick={async () => { await post('/api/openrouter/disconnect'); toast('OpenRouter disconnected', 'info'); loadOr(); }}>Disconnect OpenRouter</button>
       </div>
     </section>
   );

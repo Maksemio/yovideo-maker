@@ -17,6 +17,7 @@ def main(argv=None):
     bench = sub.add_parser("benchmark", help="measure installed models on this Mac (isolated subprocesses)")
     bench.add_argument("--kind", choices=["llm", "image", "tts", "whisper"], default=None)
     sub.add_parser("tiers", help="show the hardware tier matrix + this Mac's plan")
+    sub.add_parser("tiers-json", help="machine-readable tier plan (used by install.sh)")
     dl = sub.add_parser("download-model", help="download + benchmark one model (resumable)")
     dl.add_argument("model_id")
 
@@ -42,6 +43,13 @@ def main(argv=None):
         from .benchmark import main as bench_main
         bench_main([args.kind] if args.kind else [])
         return
+    if args.cmd == "tiers-json":
+        from .hardware import probe as _probe
+        from .tiers import tier_for_ram, tier_plan, TIERS as _TIERS
+        ram = _probe().total_ram_gb
+        print(json.dumps({"ram_gb": ram, "detected_tier": tier_for_ram(ram),
+                          "plans": [tier_plan(t) for t in _TIERS]}))
+        return
     if args.cmd == "tiers":
         from .hardware import probe as _probe
         from .tiers import tier_for_ram, tier_plan, TIERS
@@ -63,9 +71,9 @@ def main(argv=None):
         jid = jobs[0]["id"]
         print(f"downloading {args.model_id} (job {jid})…")
         while True:
-            j = get_job(jid)
+            j = get_job(jid, store)
             print(f"  {j['status']} {j['downloaded_gb']}/{j['size_gb']} GB", flush=True)
-            if j["status"] in ("done", "failed"):
+            if j["status"] in ("done", "failed", "cancelled"):
                 print("result:", j)
                 break
             _time.sleep(15)

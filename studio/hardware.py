@@ -41,22 +41,13 @@ def _sysctl(key: str) -> str | None:
 
 
 def classify_tier(ram_gb: float) -> tuple[str, float, list[str]]:
-    """Reserve: ~2GB OS/frontend baseline + 25% safety headroom for render."""
-    budget = max(1.0, ram_gb - 2.0 - 0.25 * ram_gb)
+    """Delegates to tiers.py (single source of truth for tier definitions)."""
+    from .tiers import tier_for_ram, inference_budget_gb, TIERS
+    tier = tier_for_ram(ram_gb)
+    notes = [TIERS[tier]["notes"]]
     if ram_gb < 16:
-        return "entry", budget, [
-            "Small quantized LLMs only; sequential (one heavy model at a time).",
-            "Lightweight image model; prefer 5-10 min videos.",
-        ]
-    if ram_gb < 32:
-        return "balanced", budget, [
-            "Mid-size quantized LLMs; FLUX.2-klein-4B only if smoke test passes.",
-            "Recommended for 10-20 min videos with narrative-paced scenes.",
-        ]
-    return "studio", budget, [
-        "Larger quantized LLMs; higher-resolution image variants.",
-        "Multiple light tasks may run beside one heavy task.",
-    ]
+        notes.append("Small quantized LLMs only; sequential (one heavy model at a time).")
+    return tier, inference_budget_gb(ram_gb), notes
 
 
 def probe() -> HardwareProfile:

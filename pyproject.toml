@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "autonomous-youtube-studio"
+name = "yovideo-maker"
 version = "0.1.0"
 description = "Free, local-first, autonomous AI YouTube production studio for Apple Silicon"
 readme = "README.md"
@@ -29,6 +29,9 @@ studio = "studio.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["studio*"]
+
+[tool.setuptools.package-data]
+studio = ["assets/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

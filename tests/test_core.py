@@ -9,9 +9,11 @@ from studio.db import Store
 
 def test_tiers():
     assert classify_tier(8)[0] == "entry"
-    assert classify_tier(16)[0] == "balanced"
-    assert classify_tier(32)[0] == "studio"
-    assert classify_tier(8)[1] < classify_tier(32)[1]
+    assert classify_tier(16)[0] == "entry"
+    assert classify_tier(24)[0] == "balanced"
+    assert classify_tier(32)[0] == "professional"
+    assert classify_tier(48)[0] == "studio"
+    assert classify_tier(8)[1] < classify_tier(48)[1]
 
 
 def test_is_free_requires_proven_zero():

@@ -78,7 +78,8 @@ def test_snapshot_cycle_due_checkpoint(tmp_path):
     store = Store(tmp_path)
     ch = store.create_channel("A")
     vid = store.create_video(ch["id"], "j", "topic")
-    store.conn.execute("UPDATE videos SET created_at=? WHERE id=?", (time.time() - 25 * 3600, vid))
+    store.conn.execute("UPDATE videos SET created_at=?, published_at=? WHERE id=?",
+                       (time.time() - 25 * 3600, time.time() - 25 * 3600, vid))
     store.conn.commit()
     out = Autopilot(store).snapshot_cycle(ch["id"])
     assert out["created"] >= 1
@@ -94,7 +95,7 @@ def test_publish_gates(tmp_path, monkeypatch):
                        metadata={"publish_ready": False})
     v = store.get_video(vid)
     assert publish_video(store, v)["status"] == "blocked_qc"
-    store.update_video(vid, quality_score=100, metadata={"publish_ready": True})
+    store.update_video(vid, quality_score=100, metadata={"publish_ready": True, "qc": {"verdict": "pass"}, "factcheck": {"flags": []}})
     store.set_feature("AUTO_UPLOAD", "0")
     assert publish_video(store, store.get_video(vid))["status"] == "skipped_auto_upload_off"
     store.set_feature("AUTO_UPLOAD", "1")
