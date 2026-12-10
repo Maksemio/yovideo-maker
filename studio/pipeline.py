@@ -147,10 +147,12 @@ _NUMERIC_CLAIM = re.compile(r"\d+(?:\.\d+)?\s*(%|percent|million|billion|trillio
 _ABSOLUTE = re.compile(r"\b(always|never|everyone|nobody|all experts|proven fact)\b", re.I)
 
 
-def factcheck_script(script: dict) -> dict:
+def factcheck_script(script: dict, fictional: bool = False) -> dict:
     """Flag sentences carrying statistics/absolutes. Template scripts contain
     none by construction; LLM scripts get flagged for a repair pass, and any
-    remainder is surfaced in metadata/QC (never silently shipped clean)."""
+    remainder is surfaced in metadata/QC (never silently shipped clean).
+    Fiction (mystery/sci-fi stories) uses absolutes as narrative style —
+    only numeric claims are flagged there."""
     flags = []
     declared = {c.strip().lower() for c in script.get("claims", [])}
     for sc in script.get("scenes", []):
@@ -160,10 +162,10 @@ def factcheck_script(script: dict) -> dict:
                 flags.append({"scene": sc.get("index"), "kind": "numeric_claim",
                               "text": text[:160], "match": m.group(0)})
                 break
-        if _ABSOLUTE.search(text):
+        if not fictional and _ABSOLUTE.search(text):
             flags.append({"scene": sc.get("index"), "kind": "absolute_claim", "text": text[:160]})
     return {"flags": flags, "declared_claims": script.get("claims", []),
-            "ok": len(flags) == 0}
+            "ok": len(flags) == 0, "fictional": fictional}
 
 
 def _word_overlap(a: str, b: str) -> float:
@@ -293,6 +295,8 @@ class ProductionPipeline:
 
             # 2 script ---------------------------------------------------
             if "script" not in cp:
+                cp = self._ckpt(job, stage="script")  # label BEFORE the long LLM call
+                job = self.store.get_job(job_id)
                 llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
                 try:
                     script = llm.write_script(topic, niche, target_minutes)
@@ -325,7 +329,9 @@ class ProductionPipeline:
                 script["duration_check"] = {"words": _w, "expected_words": _expected,
                                             "ratio": _ratio, "ok": 0.45 <= _ratio <= 1.8}
                 # 2b fact-check: one repair pass on flagged scenes, then re-flag
-                fc = factcheck_script(script)
+                _fictional = any(k in (niche + " " + topic).lower() for k in
+                                 ("mystery", "sci-fi", "science fiction", "story", "stories", "fiction", "tale", "horror"))
+                fc = factcheck_script(script, fictional=_fictional)
                 if fc["flags"] and not isinstance(llm, prov.TemplateLLM):
                     try:
                         flagged_text = "\n".join(f["text"] for f in fc["flags"])
@@ -350,20 +356,51 @@ class ProductionPipeline:
                         script["factcheck_repair"] = "applied"
                     except Exception as e:
                         script["factcheck_repair"] = f"failed: {e}"
-                    fc = factcheck_script(script)
+                _fictional = any(k in (niche + " " + topic).lower() for k in
+                                 ("mystery", "sci-fi", "science fiction", "story", "stories", "fiction", "tale", "horror"))
+                fc = factcheck_script(script, fictional=_fictional)
                 script["factcheck"] = fc
                 cp = self._ckpt(job, stage="script", script=script)
                 job = self.store.get_job(job_id)
 
-            # 3 storyboard ----------------------------------------------
+            # 3 storyboard (with beat splitting: long narration scenes become
+            # multiple visual beats so a 10-min video has 70+ panels, not 30
+            # held stills — the direct fix for "images are not enough")
             if "storyboard" not in cp:
                 storyboard = []
+                beat_words = int(payload.get("beat_words") or 34)
                 for sc in cp["script"]["scenes"]:
-                    storyboard.append({
-                        **sc,
-                        "image_prompt": sc["visual_brief"],
-                        "transition": "crossfade",
-                    })
+                    words = sc["narration"].split()
+                    if len(words) <= beat_words * 1.4:
+                        storyboard.append({**sc, "image_prompt": sc["visual_brief"],
+                                           "transition": "crossfade", "beat": 0})
+                        continue
+                    # split on sentence-ish boundaries into ~beat_words chunks
+                    sentences = []
+                    cur = []
+                    for w in words:
+                        cur.append(w)
+                        if w.endswith((".", "!", "?")) and len(cur) >= beat_words // 2:
+                            sentences.append(" ".join(cur)); cur = []
+                    if cur:
+                        sentences.append(" ".join(cur))
+                    chunks, buf = [], []
+                    for s in sentences:
+                        if len(" ".join(buf).split()) + len(s.split()) > beat_words and buf:
+                            chunks.append(" ".join(buf)); buf = [s]
+                        else:
+                            buf.append(s)
+                    if buf:
+                        chunks.append(" ".join(buf))
+                    for bi, chunk in enumerate(chunks):
+                        variant = "wide establishing view" if bi == 0 else ("closer detail view" if bi == 1 else "alternate angle, dramatic framing")
+                        storyboard.append({
+                            **sc, "narration": chunk,
+                            "image_prompt": f"{sc['visual_brief']}, {variant}",
+                            "transition": "panel_cut", "beat": bi,
+                        })
+                for i, sc in enumerate(storyboard):
+                    sc["index"] = i
                 cp = self._ckpt(job, stage="storyboard", storyboard=storyboard)
                 job = self.store.get_job(job_id)
 
@@ -532,13 +569,17 @@ class ProductionPipeline:
                     wt_by_idx[_rs["index"]] = _rs["word_timings"]
             for sc in cp["storyboard"]:
                 dur = float(duration_by_idx.get(sc["index"], prov.estimate_duration_sec(sc["narration"])))
-                if sc.get("section") not in seen_sections:
+                is_chapter_start = sc.get("section") not in seen_sections
+                if is_chapter_start:
                     chapters.append({"title": sc.get("section", "Chapter"), "start_sec": round(cursor, 1)})
                     seen_sections.add(sc.get("section"))
                 render_scenes.append({
                     "image": img_by_idx[sc["index"]]["image"],
                     "audio": tts_assets[sc["index"]]["audio"],
-                    "duration": dur, "motion": sc.get("motion", "slow_zoom_in"),
+                    "duration": dur, "motion": sc.get("motion", "static"),
+                    "atmosphere": render_mod.pick_atmosphere(
+                        f"{sc.get('section','')} {sc.get('visual_brief','')} {sc.get('narration','')}"),
+                    "chapter_start": bool(is_chapter_start),
                     "subtitle": sc["narration"], "start": cursor,
                     "word_timings": wt_by_idx.get(sc["index"]),
                 })
@@ -546,6 +587,8 @@ class ProductionPipeline:
 
             # 6 render ---------------------------------------------------
             if "rendered_path" not in cp:
+                cp = self._ckpt(job, stage="render")  # label BEFORE the long encode
+                job = self.store.get_job(job_id)
                 if not shutil.which("ffmpeg"):
                     raise RuntimeError("ffmpeg not found on PATH (brew install ffmpeg). Assets are checkpointed.")
                 out = vdir / "final.mp4"
@@ -593,6 +636,8 @@ class ProductionPipeline:
                                       "resolution": f"{target_w}x{target_h}"})
 
             # 7 qc v2 -----------------------------------------------------
+            cp = self._ckpt(job, stage="qc")  # label BEFORE the decode/QC pass
+            job = self.store.get_job(job_id)
             qc = qc_video(Path(cp["rendered_path"]), expected_scenes=len(render_scenes),
                           scenes=render_scenes,
                           images=[a["image"] for a in scene_assets],

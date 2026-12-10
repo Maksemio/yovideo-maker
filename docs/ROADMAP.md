@@ -52,6 +52,13 @@
 - [x] **Themes/layouts** — 6 themes, 3 layouts (Sidebar/Topbar/Focus).
 - [x] **Tiers v2 + installer hardening** — Entry/Balanced/Professional/Studio
       (≤16/24/32/48+ GB) single-source; persisted downloads w/ bench-check.
+- [x] **Frontend simplification** — 4 surfaces (Dashboard/Create/Library/
+      Settings), wizard first-run only (+ Settings replay), 5 design skins
+      (Midnight default), Advanced hidden in Settings, live progress/ETA.
+- [x] **Dark-comic video overhaul** — slow zoom deleted; full-frame panel/
+      atmosphere motion, beat splitting, comic style factory defaults
+      (psychological mystery & dark sci-fi), fiction-aware fact-check.
+- [ ] GitHub publication — prep complete (`docs/PUBLISHING.md`); publish when ready (`gh auth login` → create `yovideo-maker` public → CI → tag).
 - [ ] FLUX.2-klein-4B benchmark completion (background track; auto-promotes)
 - [ ] Tauri desktop packaging (optional, unsigned; web app is the product form)
 - [ ] Live YouTube upload verification (needs user's Google credentials)

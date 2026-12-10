@@ -90,7 +90,7 @@ class TemplateLLM:
                 "section": sec_title,
                 "narration": narration,
                 "visual_brief": f"Illustration for: {sec_title} — {topic}",
-                "motion": "slow_zoom_in" if i % 3 else "pan_left",
+                "motion": "static",
             })
         return {"topic": topic, "niche": niche, "tone": tone, "scenes": scenes,
                 "claims": [], "provider": self.id}
@@ -109,8 +109,8 @@ Target length: about {target_minutes} minutes (~{n} scenes, 35-50 words of narra
 Rules:
 - Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
 - NEVER invent statistics, dates, quotations or named studies. If you state a fact, it must be common knowledge; otherwise phrase as explanation/question.
-- Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (one of: slow_zoom_in, pan_left).
-- Return ONLY a JSON object: {{"scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"slow_zoom_in"}}], "claims": ["any factual claim made, verbatim"]}}
+- Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (always "static" — movement comes from panel cuts and atmosphere, not camera zooms).
+- Return ONLY a JSON object: {{"scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"static"}}], "claims": ["any factual claim made, verbatim"]}}
 No markdown fences, no commentary."""
 
 
@@ -136,7 +136,7 @@ def parse_script_json(text: str, topic: str, niche: str, provider_id: str) -> di
             "section": str(sc.get("section") or "Chapter"),
             "narration": narration,
             "visual_brief": str(sc.get("visual_brief") or f"Illustration: {topic}"),
-            "motion": sc.get("motion") if sc.get("motion") in ("slow_zoom_in", "pan_left") else "slow_zoom_in",
+            "motion": "static",
         })
     if len(scenes) < 2:
         raise ProviderUnavailable(f"{provider_id}: only {len(scenes)} usable scenes parsed")
@@ -526,15 +526,16 @@ class MLXWhisperSTT:
 # falls back to a deterministic style suffix. Never raises.
 # --------------------------------------------------------------------------
 def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
-    base_suffix = (", cinematic digital illustration, warm consistent palette, "
-                   "soft depth of field, no text, no watermark")
+    base_suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
+                   "limited palette of deep blues and teals with warm amber accents, halftone shading, "
+                   "wide cinematic composition with breathing room, no text, no watermark")
     if style_bible:
         base_suffix += f", style: {style_bible}"
     if llm is None or isinstance(llm, TemplateLLM):
         return brief + base_suffix, "template-suffix"
     prompt = (f"You are a prompt engineer for an image model. Rewrite this scene brief as one vivid "
               f"diffusion prompt (<=60 words, concrete visual details, consistent style). "
-              f"Style bible: {style_bible or 'cinematic digital illustration, warm palette'}. "
+              f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}. "
               f"Brief: {brief}\nOutput only the prompt.")
     try:
         if hasattr(llm, "generate_text"):
@@ -557,8 +558,9 @@ def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
 def enhance_image_prompts(briefs: list[str], style_bible: str, llm) -> dict[int, str]:
     """Batch prompt-engineering: ONE brain call for all scenes (was: one call
     + reload per scene). Returns {index: prompt}; missing -> template suffix."""
-    suffix = (", cinematic digital illustration, warm consistent palette, "
-              "soft depth of field, no text, no watermark")
+    suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
+              "limited palette of deep blues and teals with warm amber accents, halftone shading, "
+              "wide cinematic composition with breathing room, no text, no watermark")
     if style_bible:
         suffix += f", style: {style_bible}"
     fallback = {i: b + suffix for i, b in enumerate(briefs)}
@@ -567,7 +569,7 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm) -> dict[int,
     listing = "\n".join(f"{i}: {b}" for i, b in enumerate(briefs))
     prompt = (f"You are a prompt engineer for an image model. For each numbered scene brief, "
               f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style, no text in image). "
-              f"Style bible: {style_bible or 'cinematic digital illustration, warm palette'}.\n{listing}\n"
+              f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}.\n{listing}\n"
               'Return ONLY a JSON object mapping index-as-string to prompt, e.g. {"0": "...", "1": "..."}.')
     try:
         if hasattr(llm, "generate_text"):

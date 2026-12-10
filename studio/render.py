@@ -300,15 +300,91 @@ def generate_sting(out_path: Path) -> Path:
 
 
 # --------------------------------------------------------------- segments -
-def _scene_filter(motion: str, frames: int, w: int, h: int, src_w: int = 0, src_h: int = 0) -> str:
-    # Size-aware: pipeline stills are already upscaled to target, so the old
-    # unconditional 2x scale only burned CPU. Only pre-scale when needed.
-    pre = f"scale={w*2}:{h*2}," if (src_w and src_w < w * 2) else ""
-    if motion == "pan_left":
-        return (f"[0:v]{pre}crop={w}:{h}:x='(in_w-out_w)*(1-t/{frames})':y='(in_h-out_h)/2',"
-                f"fps=30,format=yuv420p")
-    return (f"[0:v]{pre}zoompan=z='min(zoom+0.0012,1.45)':x='iw/2-(iw/zoom/2)':"
-            f"y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps=30,format=yuv420p")
+def _scene_filter(motion: str, frames: int, w: int, h: int, src_w: int = 0, src_h: int = 0,
+                  atmosphere: list[str] | None = None) -> str:
+    """Full-frame base (NO crop-zoom — slow zoom deleted by design: it cropped
+    ~31% of every frame at 1.45x and felt narrow/boring over long videos).
+    Motion now = atmosphere filters + overlay weather + panel transitions.
+    Legacy motion values ('slow_zoom_in'/'pan_left') map to static full-frame."""
+    parts = []
+    if src_w and src_w < w:
+        parts.append(f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+    parts.append("fps=30")
+    for fx in (atmosphere or []):
+        if fx == "grain":
+            parts.append("noise=alls=7:allf=t")
+        elif fx == "vignette":
+            parts.append("vignette=PI/4")
+        elif fx == "fog":
+            parts.append("vignette=PI/3")
+        elif fx == "flicker":
+            parts.append("eq=brightness='0.025*sin(2*PI*t*1.7)':eval=frame")
+        elif fx == "letterbox":
+            parts.append(f"crop={w}:{h}*0.86:0:{h}*0.07,scale={w}:{h}")
+    parts.append("format=yuv420p")
+    return "[0:v]" + ",".join(parts)
+
+
+def _atmos_frames(kind: str, workdir: Path, width: int, height: int, count: int = 24) -> Path:
+    """Procedural animated overlay frames (rain streaks / rising embers),
+    cached per render. Returns the directory holding %02d.png frames."""
+    from PIL import Image, ImageDraw
+    import random as _random
+    d = workdir / f"atmos_{kind}_{width}x{height}"
+    if d.exists() and any(d.glob("*.png")):
+        return d
+    d.mkdir(parents=True, exist_ok=True)
+    rng = _random.Random(42 if kind == "rain" else 7)
+    drops = [(rng.randint(0, width), rng.randint(0, height), rng.randint(14, 30)) for _ in range(260)]
+    embers = [(rng.randint(0, width), rng.randint(0, height), rng.uniform(0.6, 2.2), rng.randint(1, 3)) for _ in range(90)]
+    for fi in range(count):
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(img)
+        if kind == "rain":
+            for x, y, ln in drops:
+                yy = (y + fi * 26) % (height + 40) - 20
+                dr.line([(x, yy), (x - ln // 5, yy + ln)], fill=(190, 210, 235, 110), width=2)
+        else:  # embers
+            for x, y, sp, r in embers:
+                yy = (y - fi * sp * 3) % height
+                dr.ellipse([x - r, yy - r, x + r, yy + r], fill=(255, 170, 60, 170))
+        img.save(d / f"{fi:02d}.png")
+    return d
+
+
+def _gutter_png(workdir: Path, width: int, height: int) -> Path:
+    """Comic panel gutter flash frame (white border, transparent center)."""
+    from PIL import Image, ImageDraw
+    p = workdir / f"gutter_{width}x{height}.png"
+    if not p.exists():
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(img)
+        bw = max(6, width // 160)
+        dr.rectangle([0, 0, width - 1, height - 1], outline=(255, 255, 255, 255), width=bw)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        img.save(p)
+    return p
+
+
+ATMOSPHERE_KEYWORDS = {
+    "rain": ("rain", "storm", "downpour", "wet street", "umbrella"),
+    "embers": ("fire", "flame", "ember", "burning", "inferno", "spark"),
+    "fog": ("fog", "mist", "smoke", "haze", "shadow", "dark alley"),
+    "flicker": ("lightning", "thunder", "electric", "storm", "flicker"),
+    "grain": ("dark", "noir", "mystery", "night", "gritty", "comic"),
+    "vignette": ("cinematic", "moody", "dark", "noir", "mystery"),
+}
+
+
+def pick_atmosphere(text: str, base: list[str] | None = None) -> list[str]:
+    t = (text or "").lower()
+    out = list(base or [])
+    for name, kws in ATMOSPHERE_KEYWORDS.items():
+        if any(k in t for k in kws) and name not in out:
+            out.append(name)
+    if "grain" not in out:
+        out.append("grain")
+    return out
 
 
 def _probe_duration(path: Path, ffprobe: str | None) -> float | None:
@@ -335,6 +411,7 @@ def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, cap
         ident = str(p)
     payload = "|".join([ident, sc.get("motion", ""), f"{sc['duration']:.2f}",
                         caption_mode, repr(sorted((style or {}).items())),
+                        ",".join(sc.get("atmosphere") or []),
                         ";".join(c["text"] for c in chunks)])
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
@@ -361,13 +438,33 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
     for ci, ch in enumerate(chunks):
         cp = caption_png(ch["text"], workdir / f"cap_{idx:04d}_{ci:02d}.png", width, height, caption_style)
         cmd += ["-loop", "1", "-framerate", "30", "-i", str(cp)]
-    filt = _scene_filter(sc.get("motion", "slow_zoom_in"), frames, width, height, _sw, _sh)
+    atmosphere = list(sc.get("atmosphere") or [])
+    atmos_inputs: list[int] = []
+    next_input = 1 + len(chunks)
+    for kind in ("rain", "embers"):
+        if kind in atmosphere:
+            frames_dir = _atmos_frames(kind, workdir, width, height)
+            cmd += ["-loop", "1", "-framerate", "30", "-i", str(frames_dir / "%02d.png")]
+            atmos_inputs.append(next_input)
+            next_input += 1
+    gutter_input = None
+    if sc.get("chapter_start") and idx > 0:
+        cmd += ["-loop", "1", "-framerate", "30", "-i", str(_gutter_png(workdir, width, height))]
+        gutter_input = next_input
+        next_input += 1
+    filt = _scene_filter(sc.get("motion", "static"), frames, width, height, _sw, _sh, atmosphere)
     label = "v0"
     filt += f"[{label}]"
     for ci, ch in enumerate(chunks):
         end = ch["start"] + ch["duration"]
         filt += f";[{label}][{ci+1}:v]overlay=0:0:enable='between(t,{ch['start']:.3f},{end:.3f})'[v{ci+1}]"
         label = f"v{ci+1}"
+    for ai in atmos_inputs:
+        filt += f";[{label}][{ai}:v]overlay=0:0[v{ai}]"
+        label = f"v{ai}"
+    if gutter_input is not None:
+        filt += f";[{label}][{gutter_input}:v]overlay=0:0:enable='between(t,0,0.18)'[vg]"
+        label = "vg"
     # fade transitions (in/out except at file edges)
     chain = f"[{label}]"
     if idx > 0:
@@ -517,6 +614,13 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
             a = int(170 * (yy - height * 0.45) / (height * 0.55))
             sd.line([(0, yy), (width, yy)], fill=(0, 0, 0, a))
     img = Image.alpha_composite(img.convert("RGBA"), scrim).convert("RGB")
+    # halftone dots (comic print texture) over the scrim area
+    hd = ImageDraw.Draw(img)
+    step = max(10, width // 64)
+    for hy in range(int(height * 0.5), height, step):
+        for hx in range(0, width, step):
+            r = max(1, (hy - int(height * 0.5)) // step // 3)
+            hd.ellipse([hx, hy, hx + r * 2, hy + r * 2], fill=(0, 0, 0))
     d = ImageDraw.Draw(img)
     kw = key_words(title)
     from .fonts import caption_font
@@ -534,9 +638,9 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
         lines.append(cur)
     y = height - 170
     for ln in lines[:2]:
-        # stroke for readability
-        d.text((52, y + 3), ln, fill=(0, 0, 0), font=font)
-        d.text((50, y), ln, fill=(255, 255, 255), font=font)
+        # heavy comic stroke for small-size readability
+        sw = max(2, width // 320)
+        d.text((50, y), ln, fill=(255, 255, 255), font=font, stroke_width=sw, stroke_fill=(0, 0, 0))
         y += int(width // 10.5)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, "PNG")

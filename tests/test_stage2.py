@@ -16,7 +16,7 @@ GOOD_JSON = """<think>plan the scenes</think>
 def test_parse_strips_think_and_validates():
     s = parse_script_json(GOOD_JSON, "Gravity", "science", "mlx:test")
     assert len(s["scenes"]) == 2
-    assert s["scenes"][1]["motion"] == "pan_left"
+    assert s["scenes"][1]["motion"] == "static"  # slow zoom deleted; motion is static+atmosphere
     assert s["provider"] == "mlx:test"
 
 

@@ -7,13 +7,20 @@ import {
 import { api, get, patch, post, toast, fmtDate } from './api';
 
 type AnyObj = any;
-const VIEWS = ['overview', 'wizard', 'studio', 'queue', 'research', 'autopilot', 'videos', 'analytics', 'strategy', 'models', 'health', 'settings'] as const;
+const VIEWS = ['dashboard', 'create', 'library', 'settings', 'wizard'] as const;
 type View = (typeof VIEWS)[number];
+const LEGACY_HASH: Record<string, View> = {
+  overview: 'dashboard', dashboard: 'dashboard',
+  studio: 'create', queue: 'create', autopilot: 'create', create: 'create',
+  videos: 'library', library: 'library',
+  research: 'settings', analytics: 'settings', strategy: 'settings', models: 'settings', health: 'settings',
+  settings: 'settings', wizard: 'wizard',
+};
 
 function useHashView(): [View, (v: View) => void] {
-  const initial = () => {
-    const h = location.hash.replace('#/', '') as View;
-    return (VIEWS as readonly string[]).includes(h) ? h : 'overview';
+  const initial = (): View => {
+    const h = location.hash.replace('#/', '');
+    return LEGACY_HASH[h] || 'dashboard';
   };
   const [view, setView] = useState<View>(initial);
   const go = (v: View) => { location.hash = '/' + v; setView(v); };
@@ -109,7 +116,6 @@ export default function App() {
   const [wizardStep, setWizardStep] = useState(0);
   const [liveJobs, setLiveJobs] = useState<Record<string, AnyObj>>({});
   const [now, setNow] = useState(Date.now());
-  const [layout, setLayout] = useState(localStorage.getItem('studio-layout') || 'sidebar');
 
   useEffect(() => {
     const h = (e: any) => {
@@ -155,10 +161,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = localStorage.getItem('studio-theme') || 'deep-dark';
-    document.documentElement.dataset.layout = layout;
-    localStorage.setItem('studio-layout', layout);
-  }, [layout]);
+    // Design skin: default Midnight; migrate legacy theme names.
+    const legacy: Record<string, string> = { 'deep-dark': 'midnight', 'clean-light': 'minimalist', graphite: 'tech', sage: 'minimalist', mono: 'hacker' };
+    let t = localStorage.getItem('studio-theme') || localStorage.getItem('studio-design') || 'midnight';
+    if (legacy[t]) t = legacy[t];
+    document.documentElement.dataset.theme = t;
+    localStorage.setItem('studio-design', t);
+    // First-run: wizard until setup completes (daily driving never shows it again)
+    get('/api/wizard').then((w: any) => {
+      if (!w.done && !location.hash) go('wizard');
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const setFeature = async (key: string, value: string) => {
     try {
@@ -181,18 +195,10 @@ export default function App() {
   const failedCount = jobs.filter(j => j.state === 'failed').length;
   const runningCount = jobs.filter(j => j.state === 'running').length;
   const navItems: { id: View; label: string; icon: any; badge?: number }[] = [
-    { id: 'overview', label: 'Overview', icon: Home },
-    { id: 'wizard', label: 'Setup Wizard', icon: Wand2 },
-    { id: 'studio', label: 'AI Studio', icon: Clapperboard },
-    { id: 'queue', label: 'Production Queue', icon: Layers, badge: runningCount || undefined },
-    { id: 'research', label: 'Research', icon: Telescope },
-    { id: 'autopilot', label: 'Autopilot', icon: Bot },
-    { id: 'videos', label: 'Library', icon: Film },
-    { id: 'analytics', label: 'Analytics', icon: LineChartIcon },
-    { id: 'strategy', label: 'Strategy & Learning', icon: BarChart3 },
-    { id: 'models', label: 'Models & Hardware', icon: Cpu },
-    { id: 'health', label: 'System Health', icon: HeartPulse, badge: failedCount || undefined },
-    { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    { id: 'dashboard', label: 'Dashboard', icon: Home },
+    { id: 'create', label: 'Create', icon: Clapperboard, badge: runningCount || undefined },
+    { id: 'library', label: 'Library', icon: Film },
+    { id: 'settings', label: 'Settings', icon: SettingsIcon, badge: failedCount || undefined },
   ];
 
   return (
@@ -226,20 +232,14 @@ export default function App() {
       </aside>
 
       <main>
-        {view === 'overview' && <Overview go={go} hardware={hardware} jobs={jobs} videos={videos} features={features} onEdit={openScript} onRetry={retryJob} now={now} liveJobs={liveJobs} />}
+        {view === 'dashboard' && <Overview go={go} hardware={hardware} jobs={jobs} videos={videos} features={features} onEdit={openScript} onRetry={retryJob} now={now} liveJobs={liveJobs} channelId={channelId} channels={channels} />}
         {view === 'wizard' && <Wizard step={wizardStep} setStep={setWizardStep} channelId={channelId} channels={channels} refresh={refresh} go={go} />}
-        {view === 'studio' && <Studio channelId={channelId} go={go} />}
-        {view === 'queue' && (
-          <QueueView jobs={jobs} onEdit={openScript} onRetry={retryJob} editingJob={editingJob} scenes={scenes} setScenes={setScenes} refresh={refresh} now={now} liveJobs={liveJobs} />
+        {view === 'create' && (
+          <CreateView channelId={channelId} go={go} features={features} setFeature={setFeature} refresh={refresh}
+            jobs={jobs} onEdit={openScript} onRetry={retryJob} editingJob={editingJob} scenes={scenes} setScenes={setScenes} now={now} liveJobs={liveJobs} />
         )}
-        {view === 'research' && <Research channelId={channelId} />}
-        {view === 'autopilot' && <Autopilot features={features} setFeature={setFeature} refresh={refresh} channelId={channelId} />}
-        {view === 'videos' && <Library videos={videos} refresh={refresh} />}
-        {view === 'analytics' && <Analytics />}
-        {view === 'strategy' && <Strategy channelId={channelId} />}
-        {view === 'models' && <Models />}
-        {view === 'health' && <Health go={go} onRetry={retryJob} />}
-        {view === 'settings' && <Settings channels={channels} channelId={channelId} features={features} setFeature={setFeature} refresh={refresh} layout={layout} setLayout={setLayout} />}
+        {view === 'library' && <Library videos={videos} refresh={refresh} />}
+        {view === 'settings' && <Settings channels={channels} channelId={channelId} features={features} setFeature={setFeature} refresh={refresh} go={go} onRetry={retryJob} />}
       </main>
 
       <div className="toastbox" aria-live="polite">
@@ -250,51 +250,84 @@ export default function App() {
 }
 
 /* ================= Overview ================= */
-function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, liveJobs }: any) {
+function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, liveJobs, channelId, channels }: any) {
   const done = videos.filter((v: any) => v.status === 'rendered_qc_pass').length;
   const failed = jobs.filter((j: any) => j.state === 'failed');
-  const bw = videos.filter((v: any) => v.metadata?.stt_verify?.mode === 'mlx-whisper').length;
+  const running = jobs.find((j: any) => j.state === 'running');
+  const channel = channels?.find((c: any) => c.id === channelId) || channels?.[0];
+  const [insights, setInsights] = useState<string[]>([]);
+  useEffect(() => { get('/api/analytics').then((a: any) => setInsights((a.insights || []).slice(0, 3))).catch(() => {}); }, []);
+  const live = running ? liveJobs?.[running.id] : null;
+  const prog = live?.progress || running?.checkpoint?.progress || {};
+  const pDone = prog.images_done ?? prog.tts_done ?? prog.render_done;
+  const pTotal = prog.images_total ?? prog.tts_total ?? prog.render_total;
   return (
     <section>
-      <h1>Overview</h1>
-      <p className="muted">Your local production command centre. Everything runs on this Mac — connections only add depth.</p>
-      {features.WIZARD_DONE !== '1' && (
-        <div className="panel" style={{ borderColor: 'var(--accent)', display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Sparkles size={20} color="var(--accent)" />
-          <span><strong>Finish setup once:</strong> channel, niche, voice, autonomy, models for this Mac.</span>
-          <button className="btn primary" onClick={() => go('wizard')}>Open Setup Wizard</button>
-          <button className="btn ghost" onClick={async () => { await post('/api/wizard/complete'); toast('Wizard skipped — you can reopen it anytime'); location.reload(); }}>Skip for now</button>
+      <h1>Dashboard</h1>
+      <p className="muted">{channel ? <><strong style={{ color: 'var(--text)' }}>{channel.name}</strong> · {channel.niche || 'no niche set'} · {hardware.chip} ({hardware.tier})</> : 'Set up your channel to begin.'}</p>
+
+      {running ? (
+        <div className="panel" style={{ borderColor: 'var(--accent)' }}>
+          <h2>Now producing: {running.payload?.topic || running.kind}</h2>
+          <p className="small">{STAGE_LABELS[running.checkpoint?.stage || ''] || running.state}
+            {pDone != null && pTotal ? ` — scene ${pDone}/${pTotal}` : ''}
+            {live?.eta_sec != null ? ` · ≈${fmtDur(live.eta_sec)} left` : ''}</p>
+          {pDone != null && pTotal ? <Progress value={(pDone / pTotal) * 100} /> : null}
+          <div style={{ marginTop: 10 }}><button className="btn primary" onClick={() => go('create')}>Watch progress</button></div>
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Nothing in production right now</h2>
+          <p className="muted small">Make a video manually, or switch on Auto and let the studio run itself.</p>
+          <button className="btn primary" onClick={() => go('create')}><Clapperboard size={16} /> Create a video</button>
         </div>
       )}
+
       <div className="cards">
         {[
-          ['Mac', `${hardware.chip || '—'}`, `${hardware.total_ram_gb || '—'} GB · ${hardware.cpu_cores || '—'} cores · tier ${hardware.tier || '—'}`],
-          ['Videos ready', String(done), `${videos.length} total in library`],
-          ['Running jobs', String(jobs.filter((j: any) => j.state === 'running').length), `${failed.length} failed — see Health`],
-          ['Autopilot', features.AUTOPILOT_ENABLED === '1' ? 'ON' : 'OFF', features.AUTO_UPLOAD === '1' ? 'auto-upload on' : 'auto-upload off'],
-          ['Whisper verified', String(bw), 'videos with narration check'],
-          ['Free disk', `${hardware.free_disk_gb ?? '—'} GB`, 'models + renders live here'],
+          ['Videos ready', String(done), `${videos.length} in library`],
+          ['In production', String(jobs.filter((j: any) => j.state === 'running').length), `${failed.length} failed`],
+          ['Mode', features.AUTOPILOT_ENABLED === '1' ? 'Auto' : 'Manual', features.AUTO_UPLOAD === '1' ? 'auto-upload on' : 'auto-upload off'],
+          ['This Mac', hardware.chip || '—', `${hardware.total_ram_gb || '—'} GB · free ${hardware.free_disk_gb ?? '—'} GB`],
         ].map(([k, v, sub]) => (
           <div className="card" key={k}><div className="k">{k}</div><div className="v">{v}</div><div className="muted small">{sub}</div></div>
         ))}
       </div>
+
+      <div className="panel">
+        <h2>My videos</h2>
+        {videos.length === 0 ? (
+          <EmptyState icon={Film} text="No videos yet — your first one is two minutes of setup away." action={() => go('create')} actionLabel="Create a video" />
+        ) : (
+          <div style={{ display: 'flex', gap: 10, overflowX: 'auto', paddingBottom: 4 }}>
+            {videos.slice(0, 6).map((v: any) => (
+              <button key={v.id} type="button" className="ghost" style={{ padding: 0, flex: '0 0 200px', textAlign: 'left' }} onClick={() => go('library')}>
+                <img src={`/media/${v.id}/thumbnail.png`} alt="" style={{ width: 200, borderRadius: 10, aspectRatio: '16/9', objectFit: 'cover', display: 'block' }} />
+                <span className="small" style={{ display: 'block', marginTop: 4 }}>{v.title || v.topic}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="panel">
+        <h2>What the AI studied lately</h2>
+        {insights.length === 0
+          ? <p className="muted small">No insights yet — research runs automatically in the background (competitor feeds, your results). Anything learned shows up here first.</p>
+          : insights.map((x: string, i: number) => <p key={i} className="small">▸ {x}</p>)}
+      </div>
+
       {(failed.length > 0) && (
         <div className="panel" style={{ borderColor: 'var(--bad)' }}>
           <h2><AlertTriangle size={16} style={{ verticalAlign: -2 }} /> Needs attention</h2>
           {failed.slice(0, 3).map((j: any) => <JobRow key={j.id} j={j} onRetry={onRetry} now={now} live={liveJobs?.[j.id]} />)}
-          <button className="btn small" onClick={() => go('health')}>Open System Health</button>
+          <button className="btn small" onClick={() => go('settings')}>Open Settings · Advanced</button>
         </div>
       )}
-      <div className="panel">
-        <h2>Hardware profile</h2>
-        <p><strong>{hardware.chip}</strong> · {hardware.os_version} · {hardware.architecture} · inference budget {hardware.inference_budget_gb} GB</p>
-        <p className="muted">{(hardware.notes || []).join(' ')}</p>
-        <Sparkline points={videos.map((v: any) => v.quality_score || 0)} />
-        <div className="muted small">QC scores of rendered videos</div>
-      </div>
-      <div className="panel"><h2>Recent jobs</h2>
+
+      <div className="panel"><h2>Recent activity</h2>
         {jobs.slice(0, 5).map((j: any) => <JobRow key={j.id} j={j} onEdit={onEdit} onRetry={onRetry} now={now} live={liveJobs?.[j.id]} onCancel={async (id: string) => { await post(`/api/jobs/${id}/cancel`); toast('Job cancelled', 'info'); }} />)}
-        {jobs.length === 0 && <EmptyState icon={Clapperboard} text="No jobs yet — produce your first video in AI Studio." action={() => go('studio')} actionLabel="Open AI Studio" />}
+        {jobs.length === 0 && <p className="muted small">No productions yet.</p>}
       </div>
       <ActivityFeed />
     </section>
@@ -335,9 +368,9 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   // at save time saw only the last step and silently discarded earlier answers).
   const existing = channels.find((c: any) => c.id === channelId) || channels[0];
   const [form, setForm] = useState<any>({
-    name: existing?.name || '', niche: existing?.niche || '', language: existing?.language || 'en',
+    name: existing?.name || '', niche: existing?.niche || 'Psychological mystery & dark sci-fi stories', language: existing?.language || 'en',
     resolution: existing?.brand_json?.output_resolution || '1280x720',
-    visual_style: existing?.brand_json?.visual_style || '', voice: existing?.brand_json?.voice || '',
+    visual_style: existing?.brand_json?.visual_style || '2D graphic novel dark comic illustration, bold ink outlines, deep blues/teals with amber accents, halftone shading, wide cinematic compositions', voice: existing?.brand_json?.voice || '',
     palette: existing?.brand_json?.palette || '',
     autopilot: false, autoupload: true, visibility: 'private', strict: true,
   });
@@ -372,7 +405,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
     await post('/api/settings', { strict_free_mode: !!form.strict });
     await post('/api/schedules', { channel_id: chId, kind: 'research', config: { interval_hours: 24 }, enabled: true });
     await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!form.autopilot });
-    if (finish) { await post('/api/wizard/complete'); toast('Setup saved — welcome to the studio'); go('overview'); }
+    if (finish) { await post('/api/wizard/complete'); toast('Setup saved — welcome to the studio'); go('dashboard'); }
     else toast('Saved');
     refresh();
   };
@@ -452,9 +485,34 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
             ? <button type="button" className="btn primary" onClick={() => setStep(step + 1)}>Next <ChevronRight size={16} /></button>
             : <button type="button" className="btn primary" onClick={() => saveAll(true)}><Save size={16} /> Save setup &amp; open dashboard</button>}
           <button type="button" className="btn ghost" onClick={() => saveAll(false)}>Save draft</button>
-          <button type="button" className="btn ghost" onClick={async () => { await post('/api/wizard/complete'); toast('Wizard skipped'); go('overview'); }}>Skip setup</button>
+          <button type="button" className="btn ghost" onClick={async () => { await post('/api/wizard/complete'); toast('Wizard skipped'); go('dashboard'); }}>Skip setup</button>
         </div>
       </form>
+    </section>
+  );
+}
+
+/* ================= Create (Auto / Manual) ================= */
+function CreateView({ channelId, go, features, setFeature, refresh, jobs, onEdit, onRetry, editingJob, scenes, setScenes, now, liveJobs }: any) {
+  const [mode, setMode] = useState(localStorage.getItem('studio-create-mode') || 'manual');
+  const saveMode = (m: string) => { setMode(m); localStorage.setItem('studio-create-mode', m); };
+  return (
+    <section>
+      <h1>Create</h1>
+      <p className="muted">You drive, or the studio does. Switch anytime — your choice is remembered.</p>
+      <div className="panel" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button className={`btn ${mode === 'manual' ? 'primary' : ''}`} onClick={() => saveMode('manual')}><Clapperboard size={16} /> Manual — I make videos</button>
+        <button className={`btn ${mode === 'auto' ? 'primary' : ''}`} onClick={() => saveMode('auto')}><Bot size={16} /> Auto — studio runs itself</button>
+        <span className="muted small">{mode === 'manual' ? 'You pick topics and approve edits.' : 'Research → produce → publish/export on autopilot, within your toggles.'}</span>
+      </div>
+      {mode === 'manual' ? (
+        <>
+          <Studio channelId={channelId} go={go} />
+          <QueueView jobs={jobs} onEdit={onEdit} onRetry={onRetry} editingJob={editingJob} scenes={scenes} setScenes={setScenes} refresh={refresh} now={now} liveJobs={liveJobs} />
+        </>
+      ) : (
+        <Autopilot features={features} setFeature={setFeature} refresh={refresh} channelId={channelId} />
+      )}
     </section>
   );
 }
@@ -477,7 +535,7 @@ function Studio({ channelId, go }: any) {
             captions: { mode: String(f.get('caption_mode') || 'burned'), preset: String(f.get('caption_preset') || 'classic') },
             music: { mood: String(f.get('music_mood') || 'calm'), mode: String(f.get('music_mood') || 'calm') === 'off' ? 'off' : 'generated' },
             voice: String(f.get('voice') || '') || undefined });
-          setMsg(`Job ${r.job_id} queued.`); toast('Production queued'); go('queue');
+          setMsg(`Job ${r.job_id} queued.`); toast('Production queued'); go('create');
         } catch (err: any) { setMsg('Error: ' + err.message); toast(err.message, 'err'); }
         setBusy(false);
       }}>
@@ -966,14 +1024,14 @@ function Health({ go, onRetry }: any) {
           const blob = new Blob([JSON.stringify(full, null, 2)], { type: 'application/json' });
           const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'studio-diagnostics.json'; a.click();
         }}><Download size={15} /> Download diagnostics (JSON)</button>{' '}
-        <button className="btn" onClick={() => go('models')}><Gauge size={15} /> Open benchmarks</button>
+        <button className="btn" onClick={() => go('settings')}><Gauge size={15} /> Open benchmarks</button>
       </div>
     </section>
   );
 }
 
 /* ================= Settings ================= */
-function Settings({ channels, channelId, features, setFeature, refresh, layout, setLayout }: any) {
+function Settings({ channels, channelId, features, setFeature, refresh, go, onRetry }: any) {
   const ch = channels.find((c: any) => c.id === channelId) || channels[0];
   const [ytStatus, setYtStatus] = useState('');
   const [orStatus, setOrStatus] = useState<any>(null);
@@ -982,7 +1040,22 @@ function Settings({ channels, channelId, features, setFeature, refresh, layout, 
     setOrStatus(await get('/api/openrouter/status').catch(() => null));
   }, []);
   useEffect(() => { get('/api/youtube/status').then(s => setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.')).catch(() => {}); loadOr(); }, [loadOr]);
-  const theme = localStorage.getItem('studio-theme') || 'deep-dark';
+  const theme = localStorage.getItem('studio-design') || localStorage.getItem('studio-theme') || 'midnight';
+  const [skin, setSkin] = useState(theme === 'deep-dark' ? 'midnight' : theme === 'clean-light' ? 'minimalist' : theme === 'graphite' ? 'tech' : theme === 'sage' ? 'minimalist' : theme === 'mono' ? 'hacker' : theme);
+  const applySkin = (s: string) => {
+    setSkin(s);
+    localStorage.setItem('studio-design', s);
+    localStorage.setItem('studio-theme', s);
+    document.documentElement.dataset.theme = s;
+    toast(`Design: ${s}`);
+  };
+  const SKINS = [
+    { id: 'midnight', name: 'Midnight', desc: 'Deep navy glass — the default', bg: '#070b1d', surface: '#141c38', accent: '#6d7cff', radius: 16 },
+    { id: 'minimalist', name: 'Minimalist', desc: 'Porcelain light, hairlines, no noise', bg: '#fafafa', surface: '#ffffff', accent: '#171717', radius: 6 },
+    { id: 'modern', name: 'Modern', desc: 'Soft violet, friendly, spacious', bg: '#eef2ff', surface: '#ffffff', accent: '#7c3aed', radius: 20 },
+    { id: 'tech', name: 'Tech', desc: 'Zinc dark, sharp corners, cyan data feel', bg: '#0a0c10', surface: '#171b22', accent: '#22d3ee', radius: 4 },
+    { id: 'hacker', name: 'Hacker', desc: 'Terminal green on black, mono everywhere', bg: '#020604', surface: '#0a140d', accent: '#22ff88', radius: 0 },
+  ];
   return (
     <section>
       <h1>Settings</h1>
@@ -1039,13 +1112,22 @@ function Settings({ channels, channelId, features, setFeature, refresh, layout, 
       </div>
 
       <div className="panel form">
-        <h2>Appearance &amp; safety</h2>
-        <label className="fl">Theme<select defaultValue={theme} onChange={e => { localStorage.setItem('studio-theme', e.target.value); document.documentElement.dataset.theme = e.target.value; }}>
-          <option value="deep-dark">Deep Dark</option><option value="clean-light">Clean Light (Porcelain)</option>
-          <option value="graphite">Graphite</option><option value="midnight">Midnight</option>
-          <option value="sage">Sage Minimal</option><option value="mono">Mono (true black)</option></select></label>
-        <label className="fl">Layout<select value={layout || 'sidebar'} onChange={e => setLayout?.(e.target.value)}>
-          <option value="sidebar">Sidebar Classic</option><option value="topbar">Topbar Minimal</option><option value="focus">Focus Theater</option></select></label>
+        <h2>Design — pick your frontend</h2>
+        <p className="muted small">Complete redesigns, not just colors. Click to apply instantly.</p>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10 }}>
+          {SKINS.map(s => (
+            <button key={s.id} type="button" onClick={() => applySkin(s.id)}
+              style={{ textAlign: 'left', padding: 12, borderRadius: 12, background: s.bg, color: '#fff', border: skin === s.id ? `2px solid ${s.accent}` : '1px solid rgba(128,128,128,.4)', cursor: 'pointer' }}>
+              <div style={{ background: s.surface, borderRadius: Math.max(0, s.radius / 2), height: 64, padding: 8, marginBottom: 8 }}>
+                <div style={{ width: '45%', height: 8, borderRadius: 4, background: s.accent, marginBottom: 6 }} />
+                <div style={{ width: '80%', height: 6, borderRadius: 3, background: 'rgba(160,160,160,.5)', marginBottom: 6 }} />
+                <div style={{ width: '65%', height: 6, borderRadius: 3, background: 'rgba(160,160,160,.35)' }} />
+              </div>
+              <strong style={{ fontSize: 13 }}>{s.name}{skin === s.id ? ' ✓' : ''}</strong>
+              <div style={{ fontSize: 11, opacity: 0.75 }}>{s.desc}</div>
+            </button>
+          ))}
+        </div>
         <label className="fl check"><input type="checkbox" checked={!!features.STRICT_FREE_MODE} onChange={e => setFeature('STRICT_FREE_MODE', e.target.checked ? '1' : '0')} /> STRICT_FREE_MODE — verified-free/local only</label>
         <label className="fl check"><input type="checkbox" checked={features.DEV_TOKEN_FILE === '1'} onChange={e => setFeature('DEV_TOKEN_FILE', e.target.checked ? '1' : '0')} /> Allow dev token file fallback (0600) if Keychain unavailable</label>
       </div>
@@ -1102,6 +1184,22 @@ function Settings({ channels, channelId, features, setFeature, refresh, layout, 
         <p className="muted small">{orStatus ? (orStatus.connected ? `✅ Connected (${orStatus.source})${orStatus.model ? ' · model: ' + orStatus.model : ''}` : 'Not connected — local brain only.') : ''}</p>
         <button className="btn small danger" type="button" onClick={async () => { await post('/api/openrouter/disconnect'); toast('OpenRouter disconnected', 'info'); loadOr(); }}>Disconnect OpenRouter</button>
       </div>
+
+      <div className="panel">
+        <h2>Setup</h2>
+        <p className="muted small">The wizard only appears on first run. Re-run it any time to redo channel, models, brand, or autonomy.</p>
+        <button className="btn" type="button" onClick={() => go?.('wizard')}><Wand2 size={15} /> Run setup wizard again</button>
+      </div>
+
+      <details className="panel">
+        <summary style={{ cursor: 'pointer', fontWeight: 700 }}>Advanced — research, analytics, models &amp; health (optional)</summary>
+        <p className="muted small" style={{ marginTop: 10 }}>The studio handles all of this automatically in the background. Open only if you want to dig in.</p>
+        <Research channelId={channelId} />
+        <Analytics />
+        <Strategy channelId={channelId} />
+        <Models />
+        <Health go={go} onRetry={onRetry} />
+      </details>
     </section>
   );
 }
