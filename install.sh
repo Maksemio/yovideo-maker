@@ -107,6 +107,27 @@ else
   echo "  ${DIM}npm/Node not found — using the built-in fallback UI. Install Node.js for the full React UI.${RST}"
 fi
 
+# Launch the app NOW (if requested): models download afterwards, live in the wizard.
+SERVER_UP=0
+if [ "$LAUNCH" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+  if curl -s --max-time 2 http://127.0.0.1:8765/api/health >/dev/null 2>&1; then
+    SERVER_UP=1; echo "  ✓ app already running at http://127.0.0.1:8765"
+  else
+    nohup .venv/bin/studio serve > .yovideo-server.log 2>&1 < /dev/null &
+    for _ in $(seq 1 30); do
+      curl -s --max-time 2 http://127.0.0.1:8765/api/health >/dev/null 2>&1 && break
+      sleep 1
+    done
+    if curl -s --max-time 2 http://127.0.0.1:8765/api/health >/dev/null 2>&1; then
+      SERVER_UP=1
+      echo "  ✓ app running at http://127.0.0.1:8765 — models now download in the background (watch the wizard)"
+      command -v open >/dev/null 2>&1 && open http://127.0.0.1:8765 || true
+    else
+      echo "  ${DIM}server start is taking long — see .yovideo-server.log; models will download in-terminal${RST}"
+    fi
+  fi
+fi
+
 if [ "$WITH_MODELS" = 1 ]; then
   step "AI models for your Mac"
   if [ "$DRY_RUN" = 1 ]; then
@@ -118,10 +139,47 @@ if [ "$WITH_MODELS" = 1 ]; then
       || die "Not enough free disk: need ~${TOTAL_GB} GB models + 8 GB headroom, have ${FREE_GB} GB. Free space or re-run with --no-models."
     printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); [print(f"   • {m[chr(105)+chr(100)]} (~{m[chr(115)+chr(105)+chr(122)+chr(101)+chr(95)+chr(103)+chr(98)]} GB)") for p in d["plans"] if p["tier"]==d["detected_tier"] for m in p["models"]]'
     MODELS="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(" ".join(m["id"] for p in d["plans"] if p["tier"]==d["detected_tier"] for m in p["models"]))')"
-    for m in $MODELS; do
-      echo "  ↓ $m (resumable — safe to Ctrl-C and re-run)"
-      .venv/bin/studio download-model "$m" || echo "  ${RED}⚠ $m incomplete — re-run installer or finish in the wizard.${RST}"
-    done
+    if [ "$SERVER_UP" = 1 ]; then
+      echo "  Downloading through the app (progress also visible in the wizard)…"
+      IDS_JSON="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps([m["id"] for p in d["plans"] if p["tier"]==d["detected_tier"] for m in p["models"]]))')"
+      curl -s -X POST http://127.0.0.1:8765/api/downloads -H 'Content-Type: application/json' \
+        -d "{\"model_ids\": $IDS_JSON}" > .yovideo-download-jobs.json || true
+      python3 - <<'PYEOF'
+import json, time, urllib.request
+try:
+    started = {j["id"]: j["model_id"] for j in json.load(open(".yovideo-download-jobs.json"))}
+except Exception:
+    started = {}
+if not started:
+    print("  (download request failed — falling back to terminal downloads)")
+    raise SystemExit(2)
+while True:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8765/api/downloads", timeout=10) as r:
+            jobs = {j["id"]: j for j in json.load(r)}
+    except Exception:
+        time.sleep(5); continue
+    lines, done = [], True
+    for jid, mid in started.items():
+        j = jobs.get(jid, {})
+        st = j.get("status", "?")
+        lines.append(f"    {mid}: {st} {j.get('downloaded_gb', 0)}/{j.get('size_gb', '?')} GB" + (f" — {j['error']}" if j.get("error") else ""))
+        if st not in ("done", "failed", "cancelled"):
+            done = False
+    print("\r" + "\n".join(lines), flush=True)
+    if done:
+        break
+    time.sleep(5)
+PYEOF
+      DL_RC=$?
+      [ "$DL_RC" = 2 ] && SERVER_UP=0
+    fi
+    if [ "$SERVER_UP" = 0 ]; then
+      for m in $MODELS; do
+        echo "  ↓ $m (resumable — safe to Ctrl-C and re-run)"
+        .venv/bin/studio download-model "$m" || echo "  ${RED}⚠ $m incomplete — re-run installer or finish in the wizard.${RST}"
+      done
+    fi
   fi
 fi
 
@@ -134,7 +192,12 @@ printf "  Start:  ${B}./start.sh${RST}   Stop: ./stop.sh   →   http://127.0.0.
 printf "  First run opens the Setup Wizard. Uninstall anytime: ./uninstall.sh\n"
 if [ "$DRY_RUN" = 1 ]; then echo "  (dry-run: nothing was installed)"; fi
 if [ "$LAUNCH" = 1 ] && [ "$DRY_RUN" = 0 ]; then
-  echo "  Launching…"
-  (sleep 2; command -v open >/dev/null 2>&1 && open http://127.0.0.1:8765 || true) &
-  exec .venv/bin/studio serve
+  if [ "$SERVER_UP" = 1 ]; then
+    echo "  App is running at http://127.0.0.1:8765 — installer done, server stays up."
+    echo "  (Stop anytime with ./stop.sh · models keep downloading in the background if interrupted)"
+  else
+    echo "  Launching…"
+    (sleep 2; command -v open >/dev/null 2>&1 && open http://127.0.0.1:8765 || true) &
+    exec .venv/bin/studio serve
+  fi
 fi

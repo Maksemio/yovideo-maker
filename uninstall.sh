@@ -91,3 +91,7 @@ fi
 printf "\n${GREEN}${BOLD}Done.${RESET} Freed ≈ $(human $REMOVED).\n"
 echo "Source code remains in $(pwd) — delete the folder itself whenever you're ready."
 echo "Reinstall anytime: ./install.sh"
+if [ "$WITH_DATA" = 0 ]; then
+  echo "Note: your data was kept, so the app will go straight to your Dashboard (setup already done)."
+  echo "      To see the Setup Wizard again: Settings → Setup → Run setup wizard again — or reinstall with ./uninstall.sh --with-data for a fully fresh start."
+fi
