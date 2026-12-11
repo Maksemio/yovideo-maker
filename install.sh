@@ -47,6 +47,14 @@ say "Python environment"
 # Tier comes from studio/tiers.py via the CLI (no hardcoded lists here)
 PLAN_JSON=""
 if [ -x .venv/bin/studio ]; then PLAN_JSON="$(.venv/bin/studio tiers-json 2>/dev/null || true)"; fi
+# Fresh machines have no venv yet: read tiers.py directly with system python3
+if [ -z "$PLAN_JSON" ] && command -v python3 >/dev/null 2>&1; then
+  PLAN_JSON="$(PYTHONPATH=. python3 -c 'import json,sys; sys.path.insert(0,"."); from studio.tiers import tier_for_ram, tier_plan, TIERS; import platform; ram=16.0
+try:
+ import subprocess; ram=int(subprocess.run(["sysctl","-n","hw.memsize"],capture_output=True,text=True).stdout.strip())/2**30
+except Exception: pass
+print(json.dumps({"ram_gb":ram,"detected_tier":tier_for_ram(ram),"plans":[tier_plan(t) for t in TIERS]}))' 2>/dev/null || true)"
+fi
 EXTRA_FLAGS="--extra dev --extra mlx --extra kokoro --extra diffusers --extra whisper"
 echo "Extras: $EXTRA_FLAGS (tier-specific extras are a subset; installing all keeps later upgrades download-free)"
 run "uv sync $EXTRA_FLAGS" || die "uv sync failed (see output above)."
