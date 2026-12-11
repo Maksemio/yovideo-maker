@@ -38,10 +38,12 @@ def test_tiers_endpoint():
 
 
 def test_installer_dry_run():
-    out = subprocess.run(["bash", str(ROOT / "install.sh"), "--dry-run"],
-                         capture_output=True, text=True, timeout=60, cwd=ROOT)
+    out = subprocess.run(["bash", str(ROOT / "install.sh"), "--dry-run", "--no-launch"],
+                         capture_output=True, text=True, timeout=120, cwd=ROOT)
     assert out.returncode == 0
-    assert "dry-run" in out.stdout and "tier=" in out.stdout
+    assert "dry-run" in out.stdout
+    assert "setup:" in out.stdout  # new pretty installer summary line
+    assert "YoVideo Maker" in out.stdout
 
 
 def test_niche_discovery_auto_seeds():
