@@ -99,3 +99,19 @@ def test_run_now_and_status_endpoints():
     st = c.get(f"/api/autopilot/status?channel_id={ch['id']}").json()
     assert "schedules" in st and "queue" in st and "learning" in st
     assert any(x["kind"] == "research" and x.get("next_run_at") for x in st["schedules"])
+
+
+def test_tick_force_runs_nondue_cycles(tmp_path):
+    import time as _t
+    store = Store(tmp_path)
+    ch = store.create_channel("A")
+    store.set_feature("AUTOPILOT_ENABLED", "1")
+    s = store.upsert_schedule(ch["id"], "research", {"interval_hours": 24}, enabled=True)
+    store.touch_schedule(s["id"])  # just ran -> not due for 24h
+    ap = Autopilot(store)
+    out = ap.tick(force=False)
+    assert not any(k.startswith("research") for k in out), out  # due-only: skipped
+    out2 = ap.tick(force=True)
+    assert any(k.startswith("research") for k in out2), out2    # forced: runs now
+    scheds = {x["kind"]: x for x in store.list_schedules(ch["id"])}
+    assert "studied" in scheds["research"]["config"].get("_last_outcome", "")

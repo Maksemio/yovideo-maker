@@ -579,11 +579,26 @@ def upsert_schedule(body: ScheduleIn, request: Request):
     return store.upsert_schedule(body.channel_id or ch["id"], body.kind, body.config, body.enabled)
 
 
+class TickIn(BaseModel):
+    force: bool = False
+
+
 @app.post("/api/autopilot/tick")
-def autopilot_tick(request: Request):
+def autopilot_tick(body: TickIn | None = None, request: Request = None):  # type: ignore[assignment]
     _check_token(request)
     from .autopilot import Autopilot
-    return Autopilot(store).tick(lambda jid: pipeline.run(jid))
+    force = bool(body and body.force)
+
+    def _run():
+        try:
+            Autopilot(store).tick(lambda jid: pipeline.run(jid), force=force)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"started": True, "force": force,
+            "note": "cycles running in background — cards below update live" if force
+            else "due cycles running in background"}
 
 
 @app.post("/api/autopilot/emergency-stop")

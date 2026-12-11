@@ -977,7 +977,13 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
             : 'Turn on to let the studio run itself.'}
         </span>
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn primary" onClick={async () => { const r = await post('/api/autopilot/tick'); setMsg(JSON.stringify(r).slice(0, 400)); toast('Due cycles run now'); load(); refresh(); }}><Play size={15} /> Do everything due now</button>
+          <button className="btn primary" onClick={async () => {
+            await post('/api/autopilot/tick', { force: true });
+            setMsg('Running all steps now (research → production → review) — cards below update live…');
+            toast('All steps started — watch the cards');
+            for (let i = 0; i < 6; i++) { await new Promise(r => setTimeout(r, 5000)); load(); }
+            setMsg('');
+          }}><Play size={15} /> Do all steps now</button>
           <button className="btn danger" onClick={async () => { if (confirm('Emergency-stop Autopilot? Running productions are cancelled too.')) { await post('/api/autopilot/emergency-stop'); toast('Autopilot stopped', 'info'); refresh(); load(); } }}><OctagonX size={15} /> Emergency stop</button>
         </span>
       </div>
@@ -993,7 +999,7 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
 
       <div className="panel">
         <h2>The three automatic steps</h2>
-        {scheds.length === 0 && <p className="muted small">No cycles yet — they appear automatically after setup. Or use “Do everything due now” above.</p>}
+        {scheds.length === 0 && <p className="muted small">No cycles yet — they appear automatically after setup. Or use “Do all steps now” above.</p>}
         {scheds.map((s: any) => (
           <div className="job" key={s.id}>
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>

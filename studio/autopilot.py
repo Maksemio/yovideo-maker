@@ -65,6 +65,8 @@ CYCLE_INFO = {
 
 
 class Autopilot:
+    _tick_lock = threading.Lock()  # class-level: background + endpoint instances share it
+
     def __init__(self, store):
         self.store = store
 
@@ -229,24 +231,42 @@ class Autopilot:
                 "learning": learning,
                 "experiments_decided": sum(1 for e in exps if e.get("decision"))}
 
-    def tick(self, pipeline_run=None) -> dict:
+    def tick(self, pipeline_run=None, force: bool = False) -> dict:
+        """Run due cycles — or, with force=True (the 'Do all steps now' button),
+        EVERY enabled cycle regardless of schedule, in research→production→review
+        order so freshly researched ideas can be produced immediately.
+        Lock-guarded: a second concurrent tick returns {busy} instead of
+        double-running productions."""
+        if not self._tick_lock.acquire(blocking=False):
+            return {"busy": True, "note": "cycles already running — watch the cards update"}
+        try:
+            return self._tick_locked(pipeline_run, force)
+        finally:
+            self._tick_lock.release()
+
+    def _tick_locked(self, pipeline_run=None, force: bool = False) -> dict:
         out = {}
-        if self.store.feature("AUTOPILOT_ENABLED", "0") != "1":
+        if self.store.feature("AUTOPILOT_ENABLED", "0") != "1" and not force:
             return {"autopilot": "disabled"}
+        if self.store.feature("AUTOPILOT_ENABLED", "0") != "1" and force:
+            # explicit user command overrides the enabled flag for this run only
+            out["_note"] = "autopilot is OFF — running once because you pressed Do all steps now"
         now = time.time()
+        order = {"research": 0, "production": 1, "snapshots": 2}
         for ch in self.store.list_channels():
-            for sched in self.store.list_schedules(ch["id"]):
+            scheds = sorted(self.store.list_schedules(ch["id"]), key=lambda s: order.get(s["kind"], 9))
+            for sched in scheds:
                 if not sched.get("enabled"):
                     continue
                 kind = sched["kind"]
                 cfg = sched.get("config") or {}
-                if not schedule_due(cfg, sched.get("last_run_at"), now):
+                if not force and not schedule_due(cfg, sched.get("last_run_at"), now):
                     continue
                 self.store.touch_schedule(sched["id"])  # claim BEFORE work (idempotent)
                 try:
                     result = self.run_one(sched, ch["id"], pipeline_run)
                     out[f"{kind}:{ch['id']}"] = result
-                    outcome = str(result)[:300]
+                    outcome = self._friendly_outcome(kind, result)
                 except Exception as e:
                     out[f"{kind}:{ch['id']}"] = {"error": str(e)}
                     outcome = f"error: {e}"[:300]
@@ -256,7 +276,28 @@ class Autopilot:
                     self.store.upsert_schedule(ch["id"], kind, cfg2, enabled=bool(sched.get("enabled")))
                 except Exception:
                     pass
+                try:
+                    self.store.log_event(f"cycle_{kind}", f"{kind}: {outcome}",
+                                         channel_id=ch["id"], actor="autopilot" if not force else "user")
+                except Exception:
+                    pass
         return out
+
+    @staticmethod
+    def _friendly_outcome(kind: str, result: dict) -> str:
+        if not isinstance(result, dict):
+            return str(result)[:200]
+        if kind == "research":
+            return (f"studied {result.get('competitors', 0)} competitor(s), "
+                    f"created {result.get('ideas_created', 0)} new idea(s)")
+        if kind == "production":
+            if result.get("skipped"):
+                return f"nothing to make yet — {result['skipped']}"
+            pub = (result.get("publish") or {}).get("status", "")
+            return f"video made (job {result.get('job_id','')[:6]}), publish: {pub or '—'}"
+        if kind == "snapshots":
+            return f"reviewed results, {result.get('created', 0)} new checkpoint(s)"
+        return str(result)[:200]
 
 
 def start_background(store, pipeline_run, interval_sec: float = 60.0) -> threading.Thread:
