@@ -347,8 +347,38 @@ class ProductionPipeline:
                 cp = self._ckpt(job, stage="script")  # label BEFORE the long LLM call
                 job = self.store.get_job(job_id)
                 llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
+                # Research context + language reach the writer (previously the
+                # whole evidence report was computed then discarded).
+                _rc = payload.get("research_context") or {}
+                _ctx_parts = []
+                if isinstance(_rc, dict) and _rc:
+                    _ev = _rc.get("evidence") or {}
+                    _phr = [p.get("phrase") for p in (_ev.get("topic_phrases") or []) if p.get("phrase")]
+                    if _phr:
+                        _ctx_parts.append(f"Competitors in this niche keep returning to: {', '.join(_phr[:4])}.")
+                    _br = [b for b in (_ev.get("breakouts") or []) if b.get("title")]
+                    if _br:
+                        _ctx_parts.append("Breakout competitor videos: " + "; ".join(
+                            f"'{b['title']}' ({b.get('multiple')}x its channel median)" for b in _br[:3]))
+                    _ex = [e.get("title") for e in (_ev.get("related_examples") or []) if e.get("title")]
+                    if _ex:
+                        _ctx_parts.append("Related competitor videos: " + "; ".join(f"'{t}'" for t in _ex[:4]))
+                    if _rc.get("original_angle_hint"):
+                        _ctx_parts.append(f"Suggested original angle: {_rc['original_angle_hint']}")
+                    if _ev.get("own_history_note"):
+                        _ctx_parts.append(f"Channel history: {_ev['own_history_note']}.")
+                _research_ctx = "\n".join(_ctx_parts)
+                _lang_codes = {"en": "English", "es": "Spanish", "de": "German", "fr": "French",
+                               "it": "Italian", "pt": "Portuguese", "hi": "Hindi", "ja": "Japanese",
+                               "zh": "Mandarin Chinese"}
+                _language = _lang_codes.get(str(channel.get("language") or "en").lower()[:2], "English")
+                def _write(top, nic, mins):
+                    try:
+                        return llm.write_script(top, nic, mins, context=_research_ctx, language=_language)
+                    except TypeError:
+                        return llm.write_script(top, nic, mins)
                 try:
-                    script = llm.write_script(topic, niche, target_minutes)
+                    script = _write(topic, niche, target_minutes)
                 except Exception as e:
                     # Quota/auth death on the cloud brain: PAUSE (don't silently
                     # degrade to template junk) unless the user forced it.
@@ -369,7 +399,7 @@ class ProductionPipeline:
                 _ratio = round(_w / _expected, 2) if _expected else 0
                 if (_ratio < 0.6 or _ratio > 1.5) and not isinstance(llm, prov.TemplateLLM):
                     try:
-                        _fix = llm.write_script(topic, niche, target_minutes * (1.0 / max(_ratio, 0.1)) if _ratio > 0 else target_minutes)
+                        _fix = _write(topic, niche, target_minutes * (1.0 / max(_ratio, 0.1)) if _ratio > 0 else target_minutes)
                         if abs(_words(_fix) / _expected - 1) < abs(_ratio - 1):
                             script = _fix
                             _w = _words(script); _ratio = round(_w / _expected, 2)
@@ -430,6 +460,8 @@ class ProductionPipeline:
             _ch = self.store.get_channel(job["channel_id"]) or {}
             _brand = _ch.get("brand_json") if isinstance(_ch.get("brand_json"), dict) else {}
             _style_bible = (_brand or {}).get("visual_style", "") if isinstance(_brand, dict) else ""
+            if isinstance(_brand, dict) and _brand.get("palette"):
+                _style_bible = f"{_style_bible} palette: {_brand['palette']}".strip()
             enhanced = cp.get("enhanced_prompts")
             if enhanced is None:
                 cp = self._ckpt(job, stage="images")  # label BEFORE prompt-enhancement LLM call
@@ -437,7 +469,8 @@ class ProductionPipeline:
                 try:
                     _llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
                     _briefs = [sc["image_prompt"] for sc in cp["storyboard"]]
-                    _enh = prov.enhance_image_prompts(_briefs, _style_bible, _llm)
+                    _enh = prov.enhance_image_prompts(_briefs, _style_bible, _llm,
+                                                     context=f"Video topic: {topic}. Channel niche: {niche}.")
                     enhanced = {str(k): v for k, v in _enh.items()}
                 except Exception:
                     enhanced = {}

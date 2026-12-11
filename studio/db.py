@@ -486,6 +486,14 @@ class Store:
         d["enabled"] = bool(d["enabled"])
         return d
 
+    def cleanup_orphan_schedules(self) -> int:
+        """Delete schedule rows whose channel no longer exists (stale-id writes
+        from before channel resolution was symmetric). Returns count removed."""
+        cur = self.conn.execute(
+            "DELETE FROM schedules WHERE channel_id NOT IN (SELECT id FROM channels)")
+        self.conn.commit()
+        return cur.rowcount
+
     def list_schedules(self, channel_id: str | None = None) -> list[dict]:
         rows = (self.conn.execute("SELECT * FROM schedules WHERE channel_id=?", (channel_id,)).fetchall()
                 if channel_id else self.conn.execute("SELECT * FROM schedules").fetchall())

@@ -99,13 +99,16 @@ class TemplateLLM:
 # --------------------------------------------------------------------------
 # Shared scene-script generation (real LLMs write JSON; template is fallback)
 # --------------------------------------------------------------------------
-def script_prompt(topic: str, niche: str, target_minutes: float) -> str:
+def script_prompt(topic: str, niche: str, target_minutes: float, context: str = "",
+                  language: str = "English") -> str:
     n = max(4, min(120, round(150 * target_minutes / 42)))
+    ctx = f"\nResearch context (use the angle and evidence; do not mention 'research'):\n{context}\n" if context else ""
     return f"""You are a professional YouTube scriptwriter. Write a narration script for a video.
 Topic: {topic}
 Channel niche: {niche}
+Write the narration in {language}.
 Target length: about {target_minutes} minutes (~{n} scenes, 35-50 words of narration per scene).
-
+{ctx}
 Rules:
 - Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
 - NEVER invent statistics, dates, quotations or named studies. If you state a fact, it must be common knowledge; otherwise phrase as explanation/question.
@@ -217,11 +220,11 @@ class OpenRouterProvider:
         cands.sort(key=lambda m: any(s in m["id"] for s in skip))
         return cands[0]
 
-    def write_script(self, topic: str, niche: str, target_minutes: float) -> dict:
+    def write_script(self, topic: str, niche: str, target_minutes: float, context: str = "", language: str = "English") -> dict:
         model = self.pick_free_text_model()
         text = self.complete(model["id"], [
             {"role": "system", "content": "You output only valid JSON."},
-            {"role": "user", "content": script_prompt(topic, niche, target_minutes)},
+            {"role": "user", "content": script_prompt(topic, niche, target_minutes, context, language)},
         ], pricing=model["pricing"], max_tokens=int(min(16384, 340 * target_minutes + 1024)))
         script = parse_script_json(text, topic, niche, f"openrouter:{model['id']}")
         return script
@@ -263,9 +266,9 @@ class MLXLLMProvider:
             text_prompt = prompt
         return generate(model, tokenizer, prompt=text_prompt, max_tokens=max_tokens, verbose=False)
 
-    def write_script(self, topic: str, niche: str, target_minutes: float) -> dict:
+    def write_script(self, topic: str, niche: str, target_minutes: float, context: str = "", language: str = "English") -> dict:
         need = int(340 * target_minutes) + 1024  # narration+briefs+JSON at real token rates
-        text = self.generate_text(script_prompt(topic, niche, target_minutes),
+        text = self.generate_text(script_prompt(topic, niche, target_minutes, context, language),
                                   max_tokens=max(2048, min(16384, need)))
         return parse_script_json(text, topic, niche, f"mlx:{self.model_id}")
 
@@ -608,14 +611,16 @@ def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
     return brief + base_suffix, "template-suffix (brain unavailable)"
 
 
-def enhance_image_prompts(briefs: list[str], style_bible: str, llm) -> dict[int, str]:
+def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str = "") -> dict[int, str]:
     """Batch prompt-engineering: ONE brain call for all scenes (was: one call
-    + reload per scene). Returns {index: prompt}; missing -> template suffix."""
-    suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
-              "limited palette of deep blues and teals with warm amber accents, halftone shading, "
-              "wide cinematic composition with breathing room, no text, no watermark")
+    + reload per scene). Returns {index: prompt}; missing -> template suffix.
+    A channel style bible REPLACES the house style (never concatenated)."""
     if style_bible:
-        suffix += f", style: {style_bible}"
+        suffix = f", {style_bible}, no text, no watermark"
+    else:
+        suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
+                  "limited palette of deep blues and teals with warm amber accents, halftone shading, "
+                  "wide cinematic composition with breathing room, no text, no watermark")
     fallback = {i: b + suffix for i, b in enumerate(briefs)}
     if llm is None or isinstance(llm, TemplateLLM) or not briefs:
         return fallback
@@ -624,7 +629,8 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm) -> dict[int,
               f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style, no text in image). "
               f"Recurring characters/places MUST be described with identical wording in every prompt. "
               f"Wide compositions with breathing room; keep the bottom of frame clear for captions. "
-              f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}.\n{listing}\n"
+              f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}."
+              + (f"\nVideo context: {context}" if context else "") + f"\n{listing}\n"
               'Return ONLY a JSON object mapping index-as-string to prompt, e.g. {"0": "...", "1": "..."}.')
     try:
         if hasattr(llm, "generate_text"):

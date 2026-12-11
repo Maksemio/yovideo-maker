@@ -175,10 +175,25 @@ class Autopilot:
         try:
             vids = self.store.list_competitor_videos(channel_id)
             ch = self.store.get_channel(channel_id) or {}
-            clusters = research_engine.topic_clusters(vids, top_n=3)
-            for c in clusters:
-                topic = f"How {c['term']} works explained for beginners"
-                rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, None, 10.0)
+            # own-history for scoring feedback (real views from snapshots)
+            own_rows = []
+            try:
+                own_rows = research_engine.analyze_performance(
+                    self.store.list_videos(limit=200), self.store.list_snapshots())["videos"]
+            except Exception:
+                own_rows = []
+            # phrase-based topics (preserve real competitor topics) + cluster fallback, deduped
+            phrases = research_engine.topic_phrases(vids, top_n=3)
+            seeds = [f"The mystery of {p['phrase']}" for p in phrases]
+            if not seeds:
+                seeds = [f"How {c['term']} works explained for beginners"
+                         for c in research_engine.topic_clusters(vids, top_n=3)]
+            existing_topics = {i.get("topic", "") for i in self.store.list_ideas(channel_id)}
+            existing_topics |= {(v.get("topic") or "") for v in self.store.list_videos(limit=200)}
+            for topic in seeds:
+                if topic in existing_topics:
+                    continue  # already queued/produced — never duplicate
+                rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, own_rows, 10.0)
                 self.store.add_research_report(channel_id, topic, "rss-import", rep)
                 if rep["score"] >= 55:
                     self.store.add_idea(channel_id, topic, rep["score"], rep)
@@ -255,9 +270,11 @@ class Autopilot:
         for idea in ideas:
             if (idea.get("score") or 0) < 55:
                 continue
+            _ch = self.store.get_channel(channel_id) or {}
             job = self.store.create_job(channel_id, "produce_video", {
-                "topic": idea["topic"], "niche": "", "target_minutes": 10.0,
-                "force": False, "autopilot": True, "deep_score": idea.get("score")},
+                "topic": idea["topic"], "niche": _ch.get("niche") or "", "target_minutes": 10.0,
+                "force": False, "autopilot": True, "deep_score": idea.get("score"),
+                "research_context": idea.get("report") or {}},
                 idempotency_key=f"autopilot-{idea['id']}")
             self.store.update_idea_status(idea["id"], "producing")
             try:

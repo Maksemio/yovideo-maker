@@ -247,10 +247,23 @@ class YouTubeProvider:
     def publish(self, store, video: dict, visibility: str) -> dict:
         import httpx
         meta = video.get("metadata") or {}
+        _cat_text = f"{video.get('title') or ''} {meta.get('description', '')} {meta.get('niche', '')}".lower()
+        _cat_rules = [
+            (("science", "space", "tech", "ai ", "physics", "coding", "program"), "28"),   # Science & Technology
+            (("music", "song", "album", "band"), "10"),                                     # Music
+            (("game", "gaming", "playthrough"), "20"),                                      # Gaming
+            (("how to", "tutorial", "learn", "course", "explained"), "27"),                 # Education / Howto
+            (("story", "mystery", "fiction", "film", "movie", "comic", "dark", "horror"), "24"),  # Entertainment
+        ]
+        _cat = meta.get("category_id") or "24"
+        for _kws, _cid in _cat_rules:
+            if any(k in _cat_text for k in _kws):
+                _cat = _cid
+                break
         body = {"snippet": {"title": (video.get("title") or "Untitled")[:100],
                             "description": meta.get("description", ""),
                             "tags": meta.get("tags", []),
-                            "categoryId": "27"},
+                            "categoryId": str(_cat)},
                 "status": {"privacyStatus": visibility, "selfDeclaredMadeForKids": False}}
         token = self._access_token()
         path = Path(video["path"])

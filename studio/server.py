@@ -32,10 +32,8 @@ _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
 
 def _ensure_default_schedules() -> None:
-    """Idempotently create research/production/snapshots schedules for the
-    default channel if missing (existing installs get the full auto loop
-    without re-running the wizard)."""
     try:
+        store.cleanup_orphan_schedules()
         if not store.list_channels():
             return
         ch = store.ensure_default_channel()
@@ -80,6 +78,16 @@ def _auto_install_models() -> None:
 threading.Thread(target=_auto_install_models, daemon=True).start()
 
 app = FastAPI(title="YoVideo Maker", version="0.1.0")
+
+
+@app.middleware("http")
+async def _no_store_api(request: Request, call_next):
+    """API GETs must never be served stale by a browser/proxy cache (that made
+    schedule edits appear to not stick)."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # Quiet logs: startup/errors visible, per-request access spam suppressed
 LOG_CONFIG = {
@@ -593,8 +601,13 @@ def autopilot_status(channel_id: str | None = None):
 @app.post("/api/schedules")
 def upsert_schedule(body: ScheduleIn, request: Request):
     _check_token(request)
-    ch = store.ensure_default_channel()
-    return store.upsert_schedule(body.channel_id or ch["id"], body.kind, body.config, body.enabled)
+    # Symmetric with reads: invalid/stale channel ids resolve to the default
+    # channel instead of silently writing orphan rows nobody can read back.
+    ch = (store.get_channel(body.channel_id) if body.channel_id else None) or store.ensure_default_channel()
+    row = store.upsert_schedule(ch["id"], body.kind, body.config, body.enabled)
+    if row:
+        row["channel_id"] = ch["id"]  # effective channel, so the UI can self-heal
+    return row
 
 
 class TickIn(BaseModel):

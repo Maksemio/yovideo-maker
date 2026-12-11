@@ -165,3 +165,41 @@ def test_autopilot_status_stale_channel_id():
     r = c.get("/api/autopilot/status?channel_id=does-not-exist-123")
     assert r.status_code == 200
     assert "schedules" in r.json()
+
+
+def test_topic_phrases_and_content_saturation():
+    from studio.research_engine import topic_phrases, deep_research_report, _content_words
+    vids = [
+        {"title": "The whispering signal from Europa explained", "url": "u1", "published_at": ""},
+        {"title": "Whispering signal mystery solved?", "url": "u2", "published_at": ""},
+        {"title": "Deep space signal documentary", "url": "u3", "published_at": ""},
+    ]
+    phrases = [p["phrase"] for p in topic_phrases(vids)]
+    assert any("whispering signal" in p for p in phrases)
+    # generic words alone must not count as related/saturation
+    assert _content_words("How gravity works explained for beginners") == {"gravity"}
+    rep = deep_research_report("How gravity works explained for beginners", "science explained",
+                               "rss-import", vids, [], 2.0)
+    assert rep["evidence"]["related_competitor_videos"] == 0
+
+
+def test_production_payload_carries_research_context(tmp_path):
+    """Autopilot must forward niche + full research report into the job payload
+    (previously only topic+score survived; the writer saw none of the evidence)."""
+    store = Store(tmp_path)
+    ch = store.create_channel("Dark Signal", niche="Psychological mystery & dark sci-fi stories")
+    rep = {"evidence": {"topic_phrases": [{"phrase": "whispering signal"}]},
+           "original_angle_hint": "angle-x"}
+    store.add_idea(ch["id"], "The whispering signal mystery", 80, rep)
+    seen = {}
+    def fake_run(job_id):
+        job = store.get_job(job_id)
+        seen.update(job["payload"])
+        vid = store.create_video(ch["id"], job_id, job["payload"]["topic"])
+        store.update_video(vid, title="t", status="rendered_qc_pass", quality_score=100,
+                           metadata={"publish_ready": True, "qc": {"verdict": "pass"}, "factcheck": {"flags": []}})
+        return {"status": "done", "video_id": vid}
+    out = Autopilot(store).production_cycle(ch["id"], fake_run)
+    assert out["result_status"] == "done"
+    assert seen["niche"] == "Psychological mystery & dark sci-fi stories"
+    assert seen["research_context"]["original_angle_hint"] == "angle-x"

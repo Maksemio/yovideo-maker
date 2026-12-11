@@ -1,5 +1,5 @@
 export async function api<T = any>(path: string, opts?: RequestInit): Promise<T> {
-  const r = await fetch(path, opts);
+  const r = await fetch(path, { cache: 'no-store', ...opts });
   if (!r.ok) {
     let msg = await r.text();
     try { msg = JSON.parse(msg).detail || msg; } catch { /* plain text */ }

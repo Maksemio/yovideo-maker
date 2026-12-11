@@ -174,7 +174,11 @@ export default function App() {
         get('/api/jobs').catch(() => []), get('/api/videos').catch(() => []), get('/api/channels').catch(() => []),
       ]);
       setFeatures(f || {}); setHardware(hw || {}); setJobs(js || []); setVideos(vs || []); setChannels(cs || []);
-      if (!channelId && cs?.[0]) { setChannelId(cs[0].id); localStorage.setItem('studio-channel', cs[0].id); }
+      // Self-heal stale channel ids (e.g. after a data wipe): if the stored id
+      // no longer exists, silently switch to the real first channel.
+      if (cs?.length && (!channelId || !cs.some((c: any) => c.id === channelId))) {
+        setChannelId(cs[0].id); localStorage.setItem('studio-channel', cs[0].id);
+      }
     } catch { /* surfaced via toasts on actions */ }
   }, [channelId]);
 
@@ -1045,11 +1049,11 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
             : `${cfg.interval_days || 2} day(s) at ${hourVal.padStart(2, '0')}:${minVal.padStart(2, '0')}`;
           const saveCycle = async (patchCfg: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
             await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { ...(cyc?.config || {}), ...patchCfg }, enabled });
-            load(); toast('Schedule saved');
+            await load(); toast('Schedule saved');
           };
           const saveFull = async (config: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
             await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config, enabled });
-            load(); toast('Schedule saved — it applies from the next cycle');
+            await load(); toast('Schedule saved — it applies from the next cycle');
           };
           const applyFreq = (v: string) => {
             const base = { hour: parseInt(hourVal), minute: parseInt(minVal) };

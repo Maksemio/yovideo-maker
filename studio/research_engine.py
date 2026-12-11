@@ -202,19 +202,64 @@ def competitor_velocity(videos: list[dict]) -> dict:
             "has_metrics": bool(medians)}
 
 
+_GENERIC = {"how", "why", "what", "works", "work", "explained", "beginners", "guide",
+            "video", "videos", "story", "stories", "the", "a", "an", "and", "of", "to", "in",
+            "for", "with", "your", "you", "is", "are", "does", "do", "can", "should"}
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in _words(text) if len(w) > 2 and w not in _GENERIC}
+
+
+def topic_phrases(videos: list[dict], top_n: int = 6) -> list[dict]:
+    """Top recurring *phrases* (adjacent content-word pairs) in competitor titles —
+    preserves the actual topic instead of collapsing titles to single words.
+    Uses ORDERED tokens (research._words returns a set — order would scramble phrases)."""
+    import re as _re
+    counts: Counter = Counter()
+    for v in videos:
+        words = [w for w in _re.findall(r"[a-z0-9]+", (v.get("title", "") or "").lower())
+                 if w not in _GENERIC]
+        for a, b in zip(words, words[1:]):
+            counts[f"{a} {b}"] += 1
+    return [{"phrase": p, "videos": n} for p, n in counts.most_common(top_n)]
+
+
 def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: list[dict],
                          own_videos: list[dict] | None = None, target_minutes: float = 10.0) -> dict:
     """Tier-labelled research report (blueprint §6.4)."""
     base = score_idea(topic, niche, target_minutes)
-    tw = _words(topic)
+    tw = _content_words(topic)
     related = [v for v in competitor_videos
-               if tw & _words(v.get("title", "")) and len(tw & _words(v.get("title", ""))) >= 1]
+               if len(tw & _content_words(v.get("title", ""))) >= 1]
     saturation = len(related)
     clusters = topic_clusters(competitor_videos)
-    saturation_adj = -min(15, saturation * 1.5) if tier != "heuristic" else 0
+    phrases = topic_phrases(competitor_videos)
+    # Saturation only penalizes when competitors demonstrably cover the same
+    # CONTENT words (generic template words like how/explained don't count).
+    saturation_adj = -min(12, saturation * 1.0) if tier != "heuristic" else 0
     vel = competitor_velocity(competitor_videos)
-    breakout_adj = 6 if any(b["title"] and (tw & _words(b["title"])) for b in vel["breakouts"]) else 0
-    total_adj = saturation_adj + breakout_adj
+    rel_breakouts = [b for b in vel["breakouts"] if tw & _content_words(b["title"])]
+    breakout_adj = round(min(10.0, max((b["multiple"] for b in rel_breakouts), default=0) * 2.0), 1)
+    # Own-history feedback: past videos on similar content-words that outperformed
+    # (or trailed) the channel median adjust this topic's score.
+    own_adj = 0.0
+    own_note = ""
+    try:
+        perf = [v for v in (own_videos or []) if v.get("latest_views") is not None]
+        if len(perf) >= 2:
+            vals = sorted(v["latest_views"] for v in perf)
+            med = vals[len(vals) // 2] or 0
+            sim = [v for v in perf if tw & _content_words(v.get("title") or v.get("topic") or "")]
+            if sim and med > 0:
+                ratio = (sum(v["latest_views"] for v in sim) / len(sim)) / med
+                if ratio >= 1.5:
+                    own_adj, own_note = 6.0, f"your similar past videos averaged {ratio:.1f}x channel median views"
+                elif ratio <= 0.5:
+                    own_adj, own_note = -6.0, f"your similar past videos averaged {ratio:.1f}x channel median views (underperformed)"
+    except Exception:
+        own_adj, own_note = 0.0, ""
+    total_adj = saturation_adj + breakout_adj + own_adj
     score = round(base["score"] + total_adj + (3 if saturation else 0), 1)
     unknowns = ["competitor view counts/velocity (needs API tier or repeated RSS observations)"]
     if tier == "heuristic":
@@ -230,13 +275,16 @@ def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: l
             "related_examples": [{"title": v.get("title", ""), "url": v.get("url", ""),
                                   "published_at": v.get("published_at", "")} for v in related[:5]],
             "topic_clusters": clusters,
+            "topic_phrases": phrases,
             "breakouts": vel["breakouts"],
             "channel_median_views_per_day": vel["channel_median_vpd"],
             "own_channel_videos": len(own_videos or []),
+            "own_history_adjustment": own_adj,
+            "own_history_note": own_note,
         },
-        "original_angle_hint": f"Address '{topic}' through the strongest recurring cluster "
-                               f"({clusters[0]['term'] if clusters else 'your niche core'}) with an angle competitors "
-                               "have not covered in their titles.",
+        "original_angle_hint": (f"Address '{topic}' through the strongest recurring phrase "
+                                f"('{phrases[0]['phrase'] if phrases else (clusters[0]['term'] if clusters else 'your niche core')}') "
+                                "with an angle competitors have not covered in their titles."),
         "unknowns": unknowns,
         "note": "Scores rank ideas for production; they are not view predictions.",
     }
