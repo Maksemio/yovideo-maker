@@ -105,7 +105,11 @@ def test_wizard_has_no_model_step():
 
 def test_wizard_complete_ensures_channel():
     from studio.server import store as _s
-    _s.conn.execute("DELETE FROM channels"); _s.conn.commit()
+    _s.conn.execute("PRAGMA foreign_keys=OFF")
+    for tbl in ("jobs", "videos", "assets", "publish_records", "performance_snapshots", "ideas", "channels"):
+        _s.conn.execute(f"DELETE FROM {tbl}")
+    _s.conn.commit()
+    _s.conn.execute("PRAGMA foreign_keys=ON")
     assert client.get("/api/channels").json() == []
     r = client.post("/api/wizard/complete")
     assert r.status_code == 200
