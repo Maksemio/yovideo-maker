@@ -53,9 +53,9 @@ RAM decides what fits; your chip only feeds time estimates. One tap in the wizar
 | Setup | Your Mac | Downloads | You get |
 |---|---|---|---|
 | **Low** | 16 GB Air/Pro | ~10 GB | Compact writer, comic pictures, Kokoro voice. Shorter videos. |
-| **Medium** | 24 GB | ~14 GB | Full writer, narration verification, comfortable speed. **Most people.** |
+| **Medium** | 24 GB Air/Pro| ~14 GB | Full writer, narration verification, comfortable speed. **Most people.** |
 | **High** | 32 GB Pro/Max | ~23 GB | FLUX-class ink-sharp comic art (4-step). |
-| **Studio** | 48 GB+ | ~30 GB | Everything, parallel renders, maximum quality. |
+| **Studio** | 48 GB+ MAX| ~30 GB | Everything, parallel renders, maximum quality. |
 
 Every model is benchmarked on *your* hardware after download; the system auto-selects from those real numbers.
 
