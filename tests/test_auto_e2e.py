@@ -154,3 +154,14 @@ def test_weekdays_schedule_due_and_next():
     assert abs(nxt - dt.datetime(2026, 12, 16, 18, 30).timestamp()) < 2
     nxt2 = next_run_at(cfg, wed_late, wed_late)
     assert abs(nxt2 - dt.datetime(2026, 12, 18, 18, 30).timestamp()) < 2  # Friday
+
+
+def test_autopilot_status_stale_channel_id():
+    """Regression (user terminal log): stale localStorage channel id after a
+    data wipe must not 500 — falls back to the default channel."""
+    from fastapi.testclient import TestClient
+    from studio.server import app
+    c = TestClient(app)
+    r = c.get("/api/autopilot/status?channel_id=does-not-exist-123")
+    assert r.status_code == 200
+    assert "schedules" in r.json()

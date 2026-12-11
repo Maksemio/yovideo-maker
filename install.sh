@@ -163,11 +163,14 @@ while True:
     for jid, mid in started.items():
         j = jobs.get(jid, {})
         st = j.get("status", "?")
-        lines.append(f"    {mid}: {st} {j.get('downloaded_gb', 0)}/{j.get('size_gb', '?')} GB" + (f" — {j['error']}" if j.get("error") else ""))
+        got = min(float(j.get('downloaded_gb', 0) or 0), float(j.get('size_gb', 0) or 0)) if j.get('size_gb') else float(j.get('downloaded_gb', 0) or 0)
+        lines.append(f"{mid.split('-')[-1]}:{st} {got:.1f}/{j.get('size_gb', '?')}GB" + (f" ⚠" if j.get("error") else ""))
         if st not in ("done", "failed", "cancelled"):
             done = False
-    print("\r" + "\n".join(lines), flush=True)
+    # single updating line (was: full block every 5s = terminal spam)
+    print("\r  ↓ " + " · ".join(lines) + "   ", end="", flush=True)
     if done:
+        print()
         break
     time.sleep(5)
 PYEOF

@@ -584,7 +584,9 @@ def schedule_run_now(sid: str, request: Request):
 @app.get("/api/autopilot/status")
 def autopilot_status(channel_id: str | None = None):
     from .autopilot import Autopilot
-    ch = store.get_channel(channel_id) if channel_id else store.ensure_default_channel()
+    # Stale channel ids (e.g. browser localStorage after a data wipe) must
+    # never 500: fall back to the default channel.
+    ch = (store.get_channel(channel_id) if channel_id else None) or store.ensure_default_channel()
     return Autopilot(store).status(ch["id"])
 
 

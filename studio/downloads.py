@@ -142,7 +142,11 @@ def list_jobs(store=None) -> list[dict]:
         jobs = [dict(j) for j in _jobs.values()]
     for j in jobs:
         if j["status"] == "downloading":
-            j["downloaded_gb"] = round(_cache_dir_size(j["repo"]), 2)
+            # Cap at expected size: FLUX cache holds a duplicate single-file
+            # copy (23.7 GB raw) vs 16 GB pipeline expectation.
+            j["downloaded_gb"] = round(min(j.get("size_gb") or 0, _cache_dir_size(j["repo"])) if j.get("size_gb") else _cache_dir_size(j["repo"]), 2)
+        elif j.get("size_gb") and (j.get("downloaded_gb") or 0) > j["size_gb"]:
+            j["downloaded_gb"] = j["size_gb"]  # historical rows recorded raw cache size
     if store is not None:
         try:
             db_jobs = store.list_download_jobs_db(limit=50)
@@ -165,7 +169,8 @@ def get_job(job_id: str, store=None) -> dict | None:
         if j:
             j = dict(j)
             if j["status"] == "downloading":
-                j["downloaded_gb"] = round(_cache_dir_size(j["repo"]), 2)
+                raw = _cache_dir_size(j["repo"])
+                j["downloaded_gb"] = round(min(j.get("size_gb") or 0, raw) if j.get("size_gb") else raw, 2)
             return j
     if store is not None:
         try:
