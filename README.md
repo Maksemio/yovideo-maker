@@ -64,7 +64,7 @@ Output: `data/videos/<id>/final.mp4` + thumbnail variants + `subs.ass` + full pr
 
 ## Mac tiers — pick yours (or let us detect it)
 
-| Setup | Your Mac | Downloads | What you get |
+| Setup | Your Mac RAM | Downloads | What you get |
 |---|---|---|---|
 | **Low** | 16 GB | ~10 GB | Compact writer brain, comic pictures, Kokoro voice. Sequential, shorter videos. |
 | **Medium** | 24 GB | ~14 GB | Full writer, narration verification, comfortable speed. **Most people land here.** |
