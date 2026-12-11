@@ -98,5 +98,6 @@ def test_produce_gate_blocks_until_models_ready(monkeypatch):
 
 def test_wizard_has_no_model_step():
     app_tsx = (ROOT / "apps/web/src/App.tsx").read_text()
-    assert "const steps = ['Channel', 'Brand & voice', 'Autonomy']" in app_tsx
+    assert "const steps = ['Channel', 'Design', 'Brand & voice', 'Autonomy']" in app_tsx
     assert "Which Mac do you have?" not in app_tsx
+    assert "DesignPicker" in app_tsx  # interactive design choice inside wizard

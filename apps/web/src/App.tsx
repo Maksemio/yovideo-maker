@@ -53,6 +53,42 @@ function Progress({ value }: { value: number }) {
 
 function Pill({ s }: { s: string }) { return <span className={`pill ${s}`}>{s}</span>; }
 
+const SKINS = [
+  { id: 'midnight', name: 'Midnight', desc: 'Deep navy glass — the default', bg: '#070b1d', surface: '#141c38', accent: '#6d7cff', radius: 16 },
+  { id: 'minimalist', name: 'Minimalist', desc: 'Porcelain light, hairlines, no noise', bg: '#fafafa', surface: '#ffffff', accent: '#171717', radius: 6 },
+  { id: 'modern', name: 'Modern', desc: 'Soft violet, friendly, spacious', bg: '#eef2ff', surface: '#ffffff', accent: '#7c3aed', radius: 20 },
+  { id: 'tech', name: 'Tech', desc: 'Zinc dark, sharp corners, cyan data feel', bg: '#0a0c10', surface: '#171b22', accent: '#22d3ee', radius: 4 },
+  { id: 'hacker', name: 'Hacker', desc: 'Terminal green on black, mono everywhere', bg: '#020604', surface: '#0a140d', accent: '#22ff88', radius: 0 },
+];
+
+export function applySkinGlobal(s: string) {
+  localStorage.setItem('studio-design', s);
+  localStorage.setItem('studio-theme', s);
+  document.documentElement.dataset.theme = s;
+}
+
+/* Design picker: live-previews skins (the whole UI restyles on click). */
+function DesignPicker() {
+  const [skin, setSkin] = useState(() => document.documentElement.dataset.theme || 'midnight');
+  const choose = (s: string) => { setSkin(s); applySkinGlobal(s); toast(`Design: ${SKINS.find(x => x.id === s)?.name}`); };
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10 }}>
+      {SKINS.map(s => (
+        <button key={s.id} type="button" onClick={() => choose(s.id)} aria-pressed={skin === s.id}
+          style={{ textAlign: 'left', padding: 12, borderRadius: 12, background: s.bg, color: (s.id === 'minimalist' || s.id === 'modern') ? '#1c1c1c' : '#fff', border: skin === s.id ? `2px solid ${s.accent}` : '1px solid rgba(128,128,128,.4)', cursor: 'pointer' }}>
+          <div style={{ background: s.surface, borderRadius: Math.max(0, s.radius / 2), height: 64, padding: 8, marginBottom: 8 }}>
+            <div style={{ width: '45%', height: 8, borderRadius: 4, background: s.accent, marginBottom: 6 }} />
+            <div style={{ width: '80%', height: 6, borderRadius: 3, background: 'rgba(160,160,160,.5)', marginBottom: 6 }} />
+            <div style={{ width: '65%', height: 6, borderRadius: 3, background: 'rgba(160,160,160,.35)' }} />
+          </div>
+          <strong style={{ fontSize: 13 }}>{s.name}{skin === s.id ? ' ✓' : ''}</strong>
+          <div style={{ fontSize: 11, opacity: 0.75 }}>{s.desc}</div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 const STAGE_LABELS: Record<string, string> = {
   research: 'Research', script: 'Script', storyboard: 'Storyboard', images: 'Visuals',
   tts: 'Voice', stt_verify: 'Verify', render: 'Render', qc: 'Quality check', thumbnail: 'Thumbnail', done: 'Done',
@@ -345,11 +381,28 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
 
 function ModelsInstalling() {
   const [jobs, setJobs] = useState<any[]>([]);
+  const samples = useRef<{ t: number; gb: number }[]>([]);
+  const [etaSec, setEtaSec] = useState<number | null>(null);
   useEffect(() => {
     let stop = false;
     const tick = async () => {
       const js = await get('/api/downloads').catch(() => []);
-      if (!stop) setJobs(js || []);
+      if (stop) return;
+      setJobs(js || []);
+      const active = (js || []).filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
+      const totalGb = active.reduce((a: number, j: any) => a + (j.downloaded_gb || 0), 0);
+      const now = Date.now() / 1000;
+      samples.current.push({ t: now, gb: totalGb });
+      if (samples.current.length > 12) samples.current.shift();
+      const first = samples.current[0];
+      const dt = now - first.t;
+      if (active.length && dt > 8 && totalGb > first.gb) {
+        const rate = (totalGb - first.gb) / dt; // GB/s
+        const remaining = active.reduce((a: number, j: any) => a + Math.max(0, (j.size_gb || 0) - (j.downloaded_gb || 0)), 0);
+        setEtaSec(Math.round(remaining / rate));
+      } else if (!active.length) {
+        setEtaSec(null);
+      }
     };
     tick();
     const iv = setInterval(tick, 4000);
@@ -357,13 +410,16 @@ function ModelsInstalling() {
   }, []);
   const active = jobs.filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
   const failed = jobs.filter((j: any) => j.status === 'failed');
+  const doneCount = jobs.filter((j: any) => j.status === 'done').length;
   if (active.length === 0 && failed.length === 0) return null;
   const doneGb = active.reduce((a: number, j: any) => a + (j.downloaded_gb || 0), 0);
   const totalGb = active.reduce((a: number, j: any) => a + (j.size_gb || 0), 0);
   return (
     <div className="panel" style={{ borderColor: 'var(--accent)' }}>
-      <h2><Download size={16} style={{ verticalAlign: -2 }} /> Installing AI models for your Mac{totalGb ? ` (${doneGb.toFixed(1)}/${totalGb.toFixed(1)} GB)` : ''}</h2>
-      <p className="muted small">This runs automatically in the background — you can set things up meanwhile. Video creation unlocks when the core models are ready.</p>
+      <h2><Download size={16} style={{ verticalAlign: -2 }} /> Installing AI models for your Mac{totalGb ? ` (${doneGb.toFixed(1)}/${totalGb.toFixed(1)} GB)` : ''}
+        {etaSec != null ? <span className="muted small"> · ≈{fmtDur(etaSec)} left</span> : ''}
+        {doneCount ? <span className="muted small"> · {doneCount} ready</span> : ''}</h2>
+      <p className="muted small">Runs automatically in the background — you can set things up meanwhile. Video creation unlocks when the core models are ready.</p>
       {active.map((j: any) => (
         <div key={j.id} style={{ marginTop: 8 }}>
           <div className="muted small" style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -477,12 +533,22 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
     await post('/api/settings', { strict_free_mode: !!form.strict });
     await post('/api/schedules', { channel_id: chId, kind: 'research', config: { interval_hours: 24 }, enabled: true });
     await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!form.autopilot });
-    if (finish) { await post('/api/wizard/complete'); toast('Setup saved — welcome to the studio'); go('dashboard'); }
+    if (finish) {
+      await post('/api/wizard/complete');
+      // kick off this Mac's tier models in the background — progress shows on Dashboard
+      try {
+        const tiers = await get('/api/tiers');
+        const det = tiers.plans.find((p: any) => p.tier === tiers.detected_tier);
+        if (det) await post('/api/downloads', { model_ids: det.models.map((m: any) => m.id) });
+      } catch { /* server boot auto-install also covers this */ }
+      toast('Setup saved — models are installing in the background, watch your Dashboard');
+      go('dashboard');
+    }
     else toast('Saved');
     refresh();
   };
 
-  const steps = ['Channel', 'Brand & voice', 'Autonomy'];
+  const steps = ['Channel', 'Design', 'Brand & voice', 'Autonomy'];
   return (
     <section>
       <h1>Setup Wizard</h1>
@@ -503,13 +569,19 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
             </select></label>
         </>)}
         {step === 1 && (<>
+          <h2>Choose your design</h2>
+          <p className="muted small">This restyles the whole studio instantly — try Midnight, Minimalist, Modern, Tech or Hacker. You can change it anytime in Settings.</p>
+          <DesignPicker />
+          <p className="muted small">🎬 Your videos are made in a dark-comic graphic-novel style by default — bold ink panels, moody atmosphere, karaoke captions. You can change the style bible next step.</p>
+        </>)}
+        {step === 2 && (<>
           <h2>Brand &amp; voice</h2>
           <label className="fl">Visual style bible<input value={form.visual_style} onChange={e => set('visual_style', e.target.value)} placeholder="cinematic digital illustration, warm palette" /></label>
           <label className="fl">Voice
             <VoiceSelect defaultValue={form.voice} onChange={v => set('voice', v)} /></label>
           <label className="fl">Palette<input value={form.palette} onChange={e => set('palette', e.target.value)} placeholder="#5b8cff, #ffb86b" /></label>
         </>)}
-        {step === 2 && (<>
+        {step === 3 && (<>
           <h2>Autonomy &amp; publishing</h2>
           <label className="fl check"><input type="checkbox" checked={form.autopilot} onChange={e => set('autopilot', e.target.checked)} /> Enable Autopilot scheduler</label>
           <label className="fl check"><input type="checkbox" checked={form.autoupload} onChange={e => set('autoupload', e.target.checked)} /> Auto-upload when YouTube connected (QC must pass)</label>
@@ -517,10 +589,19 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
             <select value={form.visibility} onChange={e => set('visibility', e.target.value)}><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
           <label className="fl check"><input type="checkbox" checked={form.strict} onChange={e => set('strict', e.target.checked)} /> STRICT_FREE_MODE — verified-free/local only</label>
           <p className="muted small">YouTube/OpenRouter connect later in Settings. Skipping is fine.</p>
+          <div className="job">
+            <strong>Your setup at a glance</strong>
+            <div className="muted small">
+              Channel: {form.name || 'My Channel'} · {form.niche || 'no niche yet'}<br />
+              Design: {SKINS.find((s: any) => s.id === document.documentElement.dataset.theme)?.name || 'Midnight'} · Resolution: {form.resolution}<br />
+              Voice: {form.voice || 'auto (best available)'} · Autopilot: {form.autopilot ? 'on' : 'off'} · Auto-upload: {form.autoupload ? 'on' : 'off'}
+            </div>
+            <div className="muted small" style={{ marginTop: 6 }}>🤖 AI models for your Mac install automatically in the background — progress + wait time appear on your Dashboard. You can already explore Settings meanwhile.</div>
+          </div>
         </>)}
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
           <button type="button" className="btn" disabled={step === 0} onClick={() => setStep(Math.max(0, step - 1))}><ChevronLeft size={16} /> Back</button>
-          {step < 2
+          {step < 3
             ? <button type="button" className="btn primary" onClick={() => setStep(step + 1)}>Next <ChevronRight size={16} /></button>
             : <button type="button" className="btn primary" onClick={() => saveAll(true)}><Save size={16} /> Save setup &amp; open dashboard</button>}
           <button type="button" className="btn ghost" onClick={() => saveAll(false)}>Save draft</button>
@@ -1139,21 +1220,7 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
   }, []);
   useEffect(() => { get('/api/youtube/status').then(s => setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.')).catch(() => {}); loadOr(); }, [loadOr]);
   const theme = localStorage.getItem('studio-design') || localStorage.getItem('studio-theme') || 'midnight';
-  const [skin, setSkin] = useState(theme === 'deep-dark' ? 'midnight' : theme === 'clean-light' ? 'minimalist' : theme === 'graphite' ? 'tech' : theme === 'sage' ? 'minimalist' : theme === 'mono' ? 'hacker' : theme);
-  const applySkin = (s: string) => {
-    setSkin(s);
-    localStorage.setItem('studio-design', s);
-    localStorage.setItem('studio-theme', s);
-    document.documentElement.dataset.theme = s;
-    toast(`Design: ${s}`);
-  };
-  const SKINS = [
-    { id: 'midnight', name: 'Midnight', desc: 'Deep navy glass — the default', bg: '#070b1d', surface: '#141c38', accent: '#6d7cff', radius: 16 },
-    { id: 'minimalist', name: 'Minimalist', desc: 'Porcelain light, hairlines, no noise', bg: '#fafafa', surface: '#ffffff', accent: '#171717', radius: 6 },
-    { id: 'modern', name: 'Modern', desc: 'Soft violet, friendly, spacious', bg: '#eef2ff', surface: '#ffffff', accent: '#7c3aed', radius: 20 },
-    { id: 'tech', name: 'Tech', desc: 'Zinc dark, sharp corners, cyan data feel', bg: '#0a0c10', surface: '#171b22', accent: '#22d3ee', radius: 4 },
-    { id: 'hacker', name: 'Hacker', desc: 'Terminal green on black, mono everywhere', bg: '#020604', surface: '#0a140d', accent: '#22ff88', radius: 0 },
-  ];
+  void theme;
   return (
     <section>
       <h1>Settings</h1>
@@ -1207,20 +1274,7 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
       <div className="panel form">
         <h2>Design — pick your frontend</h2>
         <p className="muted small">Complete redesigns, not just colors. Click to apply instantly.</p>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10 }}>
-          {SKINS.map(s => (
-            <button key={s.id} type="button" onClick={() => applySkin(s.id)}
-              style={{ textAlign: 'left', padding: 12, borderRadius: 12, background: s.bg, color: '#fff', border: skin === s.id ? `2px solid ${s.accent}` : '1px solid rgba(128,128,128,.4)', cursor: 'pointer' }}>
-              <div style={{ background: s.surface, borderRadius: Math.max(0, s.radius / 2), height: 64, padding: 8, marginBottom: 8 }}>
-                <div style={{ width: '45%', height: 8, borderRadius: 4, background: s.accent, marginBottom: 6 }} />
-                <div style={{ width: '80%', height: 6, borderRadius: 3, background: 'rgba(160,160,160,.5)', marginBottom: 6 }} />
-                <div style={{ width: '65%', height: 6, borderRadius: 3, background: 'rgba(160,160,160,.35)' }} />
-              </div>
-              <strong style={{ fontSize: 13 }}>{s.name}{skin === s.id ? ' ✓' : ''}</strong>
-              <div style={{ fontSize: 11, opacity: 0.75 }}>{s.desc}</div>
-            </button>
-          ))}
-        </div>
+        <DesignPicker />
         <label className="fl check"><input type="checkbox" checked={!!features.STRICT_FREE_MODE} onChange={e => setFeature('STRICT_FREE_MODE', e.target.checked ? '1' : '0')} /> STRICT_FREE_MODE — verified-free/local only</label>
         <label className="fl check"><input type="checkbox" checked={features.DEV_TOKEN_FILE === '1'} onChange={e => setFeature('DEV_TOKEN_FILE', e.target.checked ? '1' : '0')} /> Allow dev token file fallback (0600) if Keychain unavailable</label>
       </div>
