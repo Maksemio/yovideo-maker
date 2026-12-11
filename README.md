@@ -86,11 +86,11 @@ Output: `data/videos/<id>/final.mp4` + thumbnail variants + `subs.ass` + full pr
 
 ## Mac tiers — pick yours (or let us detect it)
 
-| Setup | Your Mac | Downloads | What you get |
+| Setup | Your Mac RAM | Downloads | What you get |
 |---|---|---|---|
-| **Low** | 16 GB Air/Pro | ~10 GB | Compact writer brain, comic pictures, Kokoro voice. Sequential, shorter videos. |
+| **Low** | 16 GB | ~10 GB | Compact writer brain, comic pictures, Kokoro voice. Sequential, shorter videos. |
 | **Medium** | 24 GB | ~14 GB | Full writer, narration verification, comfortable speed. **Most people land here.** |
-| **High** | 32 GB Pro/Max | ~23 GB | FLUX-class pictures (ink-sharp comic art, 4-step fast). |
+| **High** | 32 GB | ~23 GB | FLUX-class pictures (ink-sharp comic art, 4-step fast). |
 | **Studio** | 48 GB+ | ~30 GB | Everything: FLUX + fallback engine, parallel renders, maximum quality. |
 
 RAM decides what *fits*; your chip only affects time estimates. Every model is benchmarked on your machine after download — auto-selection uses those real numbers, never marketing claims.
