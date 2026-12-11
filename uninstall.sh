@@ -88,6 +88,6 @@ else
   echo "  kept downloaded AI models in ~/.cache/huggingface (reinstall will reuse them)"
 fi
 
-printf "\n${GREEN}${BOLD}Done.${RESET} Freed ≈ $(human $REMOVED)."
+printf "\n${GREEN}${BOLD}Done.${RESET} Freed ≈ $(human $REMOVED).\n"
 echo "Source code remains in $(pwd) — delete the folder itself whenever you're ready."
 echo "Reinstall anytime: ./install.sh"

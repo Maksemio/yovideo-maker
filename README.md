@@ -33,6 +33,7 @@ Then complete the Setup Wizard (channel → models for your Mac → brand & voic
 
 ```bash
 ./start.sh            # http://127.0.0.1:8765 — Ctrl-C stops · ./stop.sh works from any terminal
+./uninstall.sh        # remove the install when you're done (asks before touching your videos/models)
 ```
 
 Manual or Auto, your choice in **Create**: type a topic (Manual) or flip on Auto and let the studio research, produce and publish/export on a schedule. Watch live stage progress with honest time estimates in the Queue. Finished videos land in **Library** (`data/videos/<id>/`).
