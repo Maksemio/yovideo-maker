@@ -789,7 +789,20 @@ def wizard_complete(request: Request):
     _check_token(request)
     # Skipping/completing the wizard must still leave a usable channel behind
     # (previously: skip with no channel → Settings form silently dead-ended).
-    store.ensure_default_channel()
+    ch = store.ensure_default_channel()
+    # Default unattended schedules (idempotent): research, production, snapshots.
+    # Without the snapshots schedule the post-publish review loop never runs.
+    try:
+        existing = {s["kind"] for s in store.list_schedules(ch["id"])}
+        ap_on = store.feature("AUTOPILOT_ENABLED", "0") == "1"
+        if "research" not in existing:
+            store.upsert_schedule(ch["id"], "research", {"interval_hours": 24}, enabled=True)
+        if "production" not in existing:
+            store.upsert_schedule(ch["id"], "production", {"interval_hours": 48}, enabled=ap_on)
+        if "snapshots" not in existing:
+            store.upsert_schedule(ch["id"], "snapshots", {"interval_hours": 24}, enabled=True)
+    except Exception:
+        pass
     store.set_feature("WIZARD_DONE", "1")
     return {"done": True}
 

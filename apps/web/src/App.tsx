@@ -565,6 +565,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
     await post('/api/settings', { strict_free_mode: !!form.strict });
     await post('/api/schedules', { channel_id: chId, kind: 'research', config: { interval_hours: 24 }, enabled: true });
     await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!form.autopilot });
+    await post('/api/schedules', { channel_id: chId, kind: 'snapshots', config: { interval_hours: 24 }, enabled: true });
     if (finish) {
       await post('/api/wizard/complete');
       // kick off this Mac's tier models in the background — progress shows on Dashboard
