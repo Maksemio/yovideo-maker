@@ -47,10 +47,11 @@ def bench_image() -> dict:
     import os
     from .providers import DiffusersImageProvider
     if not os.environ.get("STUDIO_IMAGE_MODEL"):
-        # tier-aware default: never benchmark-download FLUX on small machines
+        # tier-aware default: professional (32GB) and studio (48GB+) benchmark FLUX,
+        # entry/balanced benchmark Dreamlike — never surprise-download 16GB on small Macs
         from .hardware import probe as _pr
         _ram = _pr().total_ram_gb
-        os.environ["STUDIO_IMAGE_MODEL"] = ("black-forest-labs/FLUX.2-klein-4B" if _ram >= 40
+        os.environ["STUDIO_IMAGE_MODEL"] = ("black-forest-labs/FLUX.2-klein-4B" if _ram > 28
                                             else "dreamlike-art/dreamlike-photoreal-2.0")
     out = Path("data/benchmarks/image_smoke.png")
     out.parent.mkdir(parents=True, exist_ok=True)

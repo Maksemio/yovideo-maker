@@ -1,122 +1,124 @@
 # YoVideo Maker
 
-**Autonomous YouTube Studio** — a free, local-first AI YouTube production studio for Apple Silicon.
+### The autonomous AI YouTube studio that lives on your Mac — free, local-first, zero mandatory cost.
 
-A **free, local-first** AI YouTube production studio for Apple Silicon. It runs the
-whole cycle on your Mac — research scoring → script → storyboard → visuals →
-narration → subtitles → render → QC → thumbnail/metadata — with **zero mandatory
-operating cost** and a `STRICT_FREE_MODE` that makes paid-model fallback impossible.
+**Research competitors → pick winning topics → write scripts → generate dark-comic art → narrate → edit → QC → publish. All on your own Mac. No subscriptions. No cloud required. No paid APIs, ever (enforced in code).**
 
-> Status: **complete local system (ready to use, ready for GitHub)**. With zero
-> connections it researches (RSS/import tiers), writes (local MLX brain),
-> illustrates, narrates (Kokoro), verifies narration (Whisper), renders
-> (FFmpeg), QCs, and exports — tested end-to-end. Optional layers slot in via
-> toggles: OpenRouter free-model brain boost, YouTube auto-upload (OAuth,
-> Keychain; simulator until you connect), FLUX images (auto-promotes when its
-> benchmark passes), Tauri desktop wrapper. Full guide: `docs/USER_GUIDE.md`.
-> Benchmarks on the dev M2 Pro: `docs/BENCHMARKS.md`.
+![Platform](https://img.shields.io/badge/macOS-Apple_Silicon-blue) ![Cost](https://img.shields.io/badge/cost-%240_mandatory-brightgreen) ![Tests](https://img.shields.io/badge/tests-71_passing-success) ![License](https://img.shields.io/badge/license-MIT-green)
 
-## Quick start (this Mac: Apple M2 Pro, 32 GB, macOS)
+---
+
+## Why YoVideo Maker exists
+
+Most "AI video generators" make slideshows with robotic voices. YoVideo Maker is a **production company in an app**: it studies your niche competitors, scores ideas before spending a minute of GPU time, writes retention-structured scripts with fact-checking, generates a consistent **2D graphic-novel / dark-comic** visual style, narrates with a real local voice, verifies the narration against the script with speech recognition, edits with panel transitions, atmosphere, music and word-timed captions — then quality-gates everything before it can publish.
+
+It runs **100% locally by default**. Optional connections (your YouTube channel, free OpenRouter models) only *add* capabilities — disconnect them and nothing breaks.
+
+## Highlights
+
+- **Autonomous by default, assisted when you want it** — Manual mode for full control, Auto mode that researches, produces, QC-checks and publishes/exports on a schedule. Emergency stop always works.
+- **Dark-comic video engine** — beat-split panels (not held stills), panel cuts, film grain, rain/fog/embers/lightning atmosphere, generated music beds with ducking (monetization-safe, never repeats), karaoke captions in bundled Inter Bold.
+- **A brain that learns** — competitor velocity/breakout detection, idea scoring calibrated by your own results, performance snapshots at 24 h / 7 d / 14 d / 30 d, controlled experiments ledger, niche lock so the AI can't wander off your topic.
+- **Honest by design** — every metric labelled actual / public / imported / estimate / unknown. QC blocks bad publishes. `STRICT_FREE_MODE` makes paid-model fallback *structurally impossible* (a model whose price can't be proven zero is refused before any network call).
+- **Beautiful & simple** — four surfaces (Dashboard · Create · Library · Settings), five complete design skins (Midnight default, Minimalist, Modern, Tech, Hacker), live stage progress with realistic time estimates, macOS notifications + activity feed.
+- **Every Mac from M1 to M6-class** — auto-detected tier (16 / 24 / 32 / 48+ GB) installs the right models for your machine after one confirmation. Resumable downloads, benchmarked on *your* hardware before use.
+
+## Quick start (5 minutes to your first video)
+
+**Requirements:** macOS on Apple Silicon · ~15–35 GB free disk (by tier) · internet for first install only.
+
+```bash
+# 1 · get the code + run the installer (detects your Mac, installs tools, downloads tier models, benchmarks, launches)
+git clone https://github.com/<you>/yovideo-maker.git
+cd yovideo-maker
+./install.sh            # or --dry-run to preview the plan, --no-models to skip downloads
+```
+
+> No Homebrew? `install.sh` tells you exactly what to do. Intel Mac? The installer stops with a clear message (local MLX models need Apple Silicon).
+
+```bash
+# 2 · start (opens your browser at http://127.0.0.1:8765)
+./start.sh
+# stop anytime: Ctrl-C in that terminal, or ./stop.sh from anywhere
+```
+
+**First run:** the Setup Wizard walks you through channel → models for your Mac → brand & voice → autonomy. Every connection step is skippable — skip them all and you're still fully operational.
+
+**Your first video (fastest path):** Dashboard → **Create → Manual** → type a topic → Produce → watch live progress with ETA → Library. CLI equivalent:
+
+```bash
+.venv/bin/studio produce --topic "The signal from Europa: a psychological mystery" \
+  --niche "Psychological mystery & dark sci-fi stories" --minutes 2
+```
+
+Output: `data/videos/<id>/final.mp4` + thumbnail variants + `subs.ass` + full production provenance in `data/studio.sqlite3`.
+
+## The four surfaces
+
+| Surface | What you do there |
+|---|---|
+| **Dashboard** | Your channel at a glance: what's producing right now (stage, progress, ETA), your latest videos, what the AI studied lately, recent activity. |
+| **Create** | **Manual** — topic form (length, resolution 720p–4K, captions, voice, music), live queue with script editor + per-scene image/voice regeneration. **Auto** — enable autopilot, pick frequency, emergency stop. |
+| **Library** | Every video: player, QC checklist in plain language, fact-check state, chapters, thumbnail picker, downloads (MP4/subtitles), publish state with link. |
+| **Settings** | Channel & brand defaults, **Design** (5 skins), Connections (YouTube, OpenRouter), and collapsed **Advanced** (research, analytics, experiments, models/benchmarks, health) plus Setup replay. |
+
+## Mac tiers — pick yours (or let us detect it)
+
+| Setup | Your Mac | Downloads | What you get |
+|---|---|---|---|
+| **Low** | 16 GB Air/Pro | ~10 GB | Compact writer brain, comic pictures, Kokoro voice. Sequential, shorter videos. |
+| **Medium** | 24 GB | ~14 GB | Full writer, narration verification, comfortable speed. **Most people land here.** |
+| **High** | 32 GB Pro/Max | ~23 GB | FLUX-class pictures (ink-sharp comic art, 4-step fast). |
+| **Studio** | 48 GB+ | ~30 GB | Everything: FLUX + fallback engine, parallel renders, maximum quality. |
+
+RAM decides what *fits*; your chip only affects time estimates. Every model is benchmarked on your machine after download — auto-selection uses those real numbers, never marketing claims.
+
+## Interfaces, explained once
+
+- **Voices** — 50+ local voices (Kokoro catalog by language/gender + macOS voices), every picker has a **▶ Preview** button. Channel default or per-video override; rate control for macOS voices.
+- **Captions** — Auto (channel defaults) or Manual per video: burned-in / soft track / both / off × presets (Classic, Bold Pop, Karaoke word-highlight, Minimal, Lower-third, Cinematic letterbox), rendered in bundled Inter Bold at your output resolution. No more illegible letters.
+- **Music** — 7 generated moods (Calm, Upbeat, Cinematic, Corporate, Lo-fi, Dark, Inspirational), uniquely seeded per video — generated by the app, so it's **monetization-safe with zero licence risk**. Or open **Settings → Music library**, upload your own tracks (license note recorded), and set them per channel/video. (YouTube Audio Library tracks are free *on YouTube* but can't be redistributed — download them yourself into the library if you want them.)
+- **Designs** — Midnight (default), Minimalist, Modern, Tech, Hacker. Complete redesigns — fonts, corners, density, nav treatment — one click, instant.
+
+## Optional connections (all off until you say so)
+
+- **YouTube** *(auto-upload)* — Settings → YouTube: create a free Google Cloud Desktop OAuth client (10-min walkthrough in `docs/USER_GUIDE.md`), paste ID+secret (Keychain only), approve in browser. Chunked resumable uploads, quota tracking, real Analytics ingestion, custom thumbnails. Until connected, "publish" produces a local simulated receipt — clearly badged, never faked.
+- **OpenRouter brain boost** — paste a free-tier key in Settings, pick a model from the live free catalogue (Gemma 4 31B-class included). Local MLX stays the default brain and automatic fallback. `STRICT_FREE_MODE` guarantees no paid model can ever be selected.
+
+## Autopilot, honestly
+
+When enabled, the scheduler runs idempotent cycles — research (competitor polling + idea generation) → production (best qualifying idea, niche-lock enforced) → QC gate → upload/export → performance snapshots. Missed cycles catch up once after sleep; failures retry with backoff and raise macOS notifications; nothing publishes without passing QC v2 (decode, black/freeze, silence, loudness, caption completeness, duplicates, fact-check). A sleeping/off Mac pauses everything safely — wake it and work resumes from checkpoints.
+
+## Privacy & costs
+
+- **$0 mandatory.** Local models (Apache/MIT/OFL-licensed), FFmpeg, SQLite. Optional free tiers only (OpenRouter free models, YouTube API free quota).
+- **Local-first:** backend binds `127.0.0.1` only; secrets live in macOS Keychain; research uses public RSS/imports without any key; LLM/cloud calls send only the task text you configure.
+- **Your data:** `data/` (videos + DB) is yours — back it up, export it, delete it. Nothing phones home.
+
+## Troubleshooting (the short version)
+
+| Symptom | Fix |
+|---|---|
+| "already running" on start | It's running — open http://127.0.0.1:8765 · restart with `./stop.sh && ./start.sh` |
+| Download stuck | Re-running the wizard/installer resumes from cache · Cancel button works |
+| Job paused (weak idea/quota) | Queue shows the reason plainly · "Force" in Create, or reconnect the brain in Settings |
+| Disk low | Settings → Advanced → Health shows sizes · delete old renders in `data/videos/` |
+| Full manual | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured numbers on an M2 Pro 32 GB |
+
+## For developers
 
 ```bash
 uv sync --extra dev --extra mlx --extra kokoro --extra diffusers --extra whisper
-brew install ffmpeg espeak-ng
-.venv/bin/studio benchmark    # measure YOUR Mac -> drives auto-selection
-./start.sh                    # http://127.0.0.1:8765  (Ctrl-C stops; ./stop.sh for background)
+uv run pytest -q            # 71 tests: pipeline, gates, tiers, concurrency, installer…
+cd apps/web && npm install && npm run build   # React frontend (install.sh does this for you)
 ```
 
-Then open the **Setup Wizard** once (all connection steps skippable), or produce from the CLI:
-
-```bash
-.venv/bin/studio produce --topic "How gravity works explained for beginners" \
-  --niche "science explained" --minutes 10
-```
-
-Output lands in `data/videos/<id>/` (`final.mp4`, `thumbnail.png`, scene assets,
-`subs.ass`), with full provenance in `data/studio.sqlite3`.
-
-## What works today
-
-- **Hardware profiler** — chip/RAM/disk/ffmpeg detection → entry/balanced/studio tier.
-- **Durable job queue** — SQLite-backed, checkpointed per stage; kill/sleep/restore
-  resumes instead of restarting. One channel object from day 1; schema is
-  multi-channel ready with enforced isolation.
-- **Provider layer** — LLM / image / TTS / STT behind interfaces + model registry
-  with licences. `STRICT_FREE_MODE` (default ON): any model whose price cannot be
-  *proven* zero is refused before any network call. There is no paid fallback path.
-- **Research gate** — explainable idea scoring (relevance, search-intent proxy,
-  evergreen, competition risk, difficulty). Weak ideas pause instead of burning hours.
-- **Production pipeline** — script → storyboard → procedural stills (or Diffusers
-  when installed) → narration (macOS `say`, or Kokoro when installed) → burned-in
-  Pillow subtitles + ASS soft track → FFmpeg Ken Burns/pan composite → loudness
-  normalisation (−14 LUFS) → QC (duration/audio/resolution/scenes) → thumbnail,
-  title options, description with chapters.
-- **Web dashboard** — Overview, AI Studio, Production Queue, Library (with playable
-  previews), Models & Hardware (incl. live OpenRouter free catalogue), Settings.
-- **Research engine (tiered)** — Tier 0 heuristic; Tier 1 competitor RSS polling + CSV import (no key); Tier 2 YouTube API when connected. Deep reports, topic clusters, niche discovery, idea queue — provenance-labelled, never dressed-up estimates.
-- **Brain routing** — local MLX default; OpenRouter free models (live catalogue, e.g. Gemma 4 31B free) boost planning/script/prompt-engineering when a key is set, with automatic local fallback.
-- **Publishing operator (optional)** — simulator by default (identical codepath, local receipts); real YouTube OAuth + resumable upload when *you* connect a Desktop client (tokens in Keychain). Auto-upload + Visibility toggles; QC failure can never publish.
-- **Autopilot + learning** — idempotent scheduler (research/production/snapshots), emergency stop, niche lock, performance snapshots, baselines, experiment ledger.
-- **Frontend (React)** — React 19 + TypeScript app (`apps/web`, built by `install.sh`): four surfaces only — **Dashboard** (channel, live production, my videos, AI digest), **Create** (Manual/Auto mode switch, script/scene editors, live stage+ETA), **Library** (QC detail, thumbnail picker, downloads), **Settings** (channel, 5 design skins with Midnight default, connections, Advanced). Vanilla UI remains as fallback if Node is unavailable.
-- **Craft v2** — word-timed captions (no truncation), real transitions, generated music bed with ducking, chapter stings, thumbnail studio (3 variants from scene stills), QC v2 gating (decode/black/silence/loudness/captions/duplicates block publishing).
-- **Tests** — 46 tests incl. end-to-end render, STRICT_FREE_MODE guardrails, RSS/CSV tiers, publish gates, scheduler, concurrency stress, installer tiers:
-  `.venv/bin/python -m pytest -q`
-
-Verified on the dev machine: `How gravity works…` → 28.6 s, 1280×720, H.264 + AAC +
-mov_text subtitles, QC 100/100. (Full transcript of runs in the project log/docs.)
-
-## Using the real AI providers
-
-Providers are **auto-selected from on-device benchmarks** (env defaults to `auto`):
-
-```bash
-uv sync --extra dev --extra mlx --extra kokoro --extra diffusers --extra whisper
-brew install espeak-ng            # Kokoro G2P
-.venv/bin/studio benchmark        # measure YOUR Mac -> drives auto-selection
-.venv/bin/studio produce --topic "…" --niche "…" --minutes 10
-```
-
-Measured on the dev M2 Pro (32 GB): MLX 128 tokens/1.3 s · Kokoro warm ·
-Whisper verification · Dreamlike 53 s/image. FLUX.2-klein-4B pending (16 GB
-download). Details: `docs/BENCHMARKS.md`. Explicit overrides still exist
-(`STUDIO_LLM_PROVIDER=mlx|openrouter|template`, `STUDIO_TTS_PROVIDER=kokoro|say|mock`,
-`STUDIO_IMAGE_PROVIDER=diffusers|procedural`, `STUDIO_IMAGE_MODEL=<hf repo>`,
-`STUDIO_VERIFY_STT=mlx-whisper|auto|off`, `STUDIO_OPENROUTER_KEY=…`).
-Without extras installed the built-in providers still produce a complete video.
-
-## Configuration
-
-Env vars: `STUDIO_DATA_DIR` (default `./data`), `STUDIO_HOST`/`STUDIO_PORT`
-(default `127.0.0.1:8765`), `STUDIO_API_TOKEN` (if set, write API calls need
-header `X-Studio-Token`), `STUDIO_LLM_PROVIDER` (`template|openrouter|mlx`),
-`STUDIO_TTS_PROVIDER` (`auto|say|kokoro|mock`), `STUDIO_IMAGE_PROVIDER`
-(`procedural|diffusers`). Secrets belong in env/Keychain at packaging time —
-never commit them (see `.gitignore`).
-
-## Project layout
-
-```
-studio/            Python backend (hardware, db, providers, research, pipeline, render, server, cli)
-studio/static/     Web dashboard (served at /)
-tests/             pytest suite
-docs/              ARCHITECTURE · MODEL_REGISTRY · ROADMAP
-apps/desktop/      Tauri 2 shell scaffold (packaging step — see its README)
-data/              local DB + rendered videos (gitignored)
-```
+Architecture, model licences, benchmarks and roadmap: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MODEL_REGISTRY.md`](docs/MODEL_REGISTRY.md) · [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md). Contributing rules (local-first, providers-behind-interfaces, licences recorded): [`CONTRIBUTING.md`](CONTRIBUTING.md). Security model: [`SECURITY.md`](SECURITY.md).
 
 ## Licence
 
-Application code: MIT (`LICENSE`). Model weights, voices and assets keep their
-own licences — the registry in `docs/MODEL_REGISTRY.md` records each one.
-Rendering uses an LGPL FFmpeg build; no Remotion dependency (its Automator
-licence carries a per-render/runtime cost incompatible with this project's
-zero-mandatory-cost rule).
+Application code: **MIT** (`LICENSE`). Model weights, voices and fonts keep their own licences (registry in `docs/MODEL_REGISTRY.md`; bundled Inter is OFL-1.1). Generated music/artwork produced *by* the app is yours to monetize.
 
-## Honest limitations (by design, tracked on the roadmap)
+---
 
-- Script quality with the built-in template writer is structural, not editorial —
-  install MLX/OpenRouter for real writing.
-- Idea scores are phrasing/niche heuristics, **not** view predictions; the YouTube
-  Data API research provider (competitor observation) is Phase 3 polish.
-- Publishing is manual/private-export only in this build; OAuth upload is next.
-- A sleeping/off Mac schedules nothing — jobs resume on wake by design.
+*YoVideo Maker — research it, write it, illustrate it, narrate it, edit it, publish it. On your Mac, for free.*

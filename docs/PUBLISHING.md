@@ -23,8 +23,14 @@ Manual checks:
 ```bash
 brew install gh
 gh auth login                   # YOUR GitHub account (browser) — only manual step
-gh repo create yovideo-maker --public --source=. --remote=origin --push
+gh repo create yovideo-maker --public --source=. --remote=origin \
+  --description "YoVideo Maker — free, local-first autonomous AI YouTube studio for Apple Silicon. Researches topics, writes scripts, generates dark-comic art, narrates, edits and publishes videos entirely on your Mac. Zero mandatory cost." \
+  --push
+gh repo edit --add-topic youtube,ai-video,automation,macos,apple-silicon,mlx,ffmpeg,open-source,content-creation
 ```
+
+Repo **About** text (for the GitHub sidebar, ≤350 chars):
+> Free, local-first autonomous AI YouTube studio for Apple Silicon: research, script, dark-comic art, narration, editing & publishing — on your Mac, $0 mandatory cost.
 
 ## 3. Verify
 
