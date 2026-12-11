@@ -531,7 +531,45 @@ class ScheduleIn(BaseModel):
 
 @app.get("/api/schedules")
 def schedules(channel_id: str | None = None):
-    return store.list_schedules(channel_id)
+    from .autopilot import next_run_at as _nra, CYCLE_INFO
+    out = []
+    for s in store.list_schedules(channel_id):
+        nxt = _nra(s.get("config") or {}, s.get("last_run_at")) if s.get("enabled") else None
+        label, desc = CYCLE_INFO.get(s["kind"], (s["kind"], ""))
+        out.append({**s, "next_run_at": nxt, "label": label, "description": desc})
+    return out
+
+
+@app.post("/api/schedules/{sid}/run-now")
+def schedule_run_now(sid: str, request: Request):
+    """Run one cycle immediately ('do it now'), wherever it is in its schedule."""
+    _check_token(request)
+    sched = store.get_schedule(sid)
+    if not sched:
+        raise HTTPException(404, "schedule not found")
+
+    def _run():
+        from .autopilot import Autopilot
+        try:
+            result = Autopilot(store).run_one(sched, sched["channel_id"], lambda jid: pipeline.run(jid))
+            cfg = {**(sched.get("config") or {}), "_last_outcome": str(result)[:300], "_last_at": _time.time()}
+            store.upsert_schedule(sched["channel_id"], sched["kind"], cfg, enabled=bool(sched.get("enabled")))
+            store.touch_schedule(sid)
+            store.log_event("schedule_run_now", f"Ran {sched['kind']} cycle now: {str(result)[:160]}",
+                            channel_id=sched["channel_id"], actor="user")
+        except Exception as e:
+            store.log_event("schedule_run_now_failed", f"{sched['kind']} run-now failed: {e}",
+                            channel_id=sched["channel_id"], actor="user")
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"started": sid, "kind": sched["kind"]}
+
+
+@app.get("/api/autopilot/status")
+def autopilot_status(channel_id: str | None = None):
+    from .autopilot import Autopilot
+    ch = store.get_channel(channel_id) if channel_id else store.ensure_default_channel()
+    return Autopilot(store).status(ch["id"])
 
 
 @app.post("/api/schedules")

@@ -98,8 +98,11 @@ function fmtDur(sec?: number | null): string {
   if (sec == null || !isFinite(sec)) return '—';
   const s = Math.round(sec);
   if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60); const r = s % 60;
-  return r ? `${m}m ${r}s` : `${m}m`;
+  if (s < 3600) { const m = Math.floor(s / 60); const r = s % 60; return r ? `${m}m ${r}s` : `${m}m`; }
+  const d = Math.floor(s / 86400); const h = Math.floor((s % 86400) / 3600);
+  if (d > 0) return h ? `${d}d ${h}h` : `${d}d`;
+  const m = Math.floor((s % 3600) / 60);
+  return m ? `${h}h ${m}m` : `${h}h`;
 }
 
 function JobRow({ j, onEdit, onRetry, onCancel, now, live }: { j: AnyObj; onEdit?: (id: string) => void; onRetry?: (id: string) => void; onCancel?: (id: string) => void; now?: number; live?: AnyObj }) {
@@ -664,7 +667,7 @@ function CreateView({ channelId, go, features, setFeature, refresh, jobs, onEdit
           <QueueView jobs={jobs} onEdit={onEdit} onRetry={onRetry} editingJob={editingJob} scenes={scenes} setScenes={setScenes} refresh={refresh} now={now} liveJobs={liveJobs} />
         </>
       ) : (
-        <Autopilot features={features} setFeature={setFeature} refresh={refresh} channelId={channelId} />
+        <Autopilot features={features} setFeature={setFeature} refresh={refresh} channelId={channelId} jobs={jobs} now={now} liveJobs={liveJobs} onEdit={onEdit} onRetry={onRetry} />
       )}
     </section>
   );
@@ -930,54 +933,123 @@ function Research({ channelId }: any) {
 }
 
 /* ================= Autopilot ================= */
-function Autopilot({ features, setFeature, refresh, channelId }: any) {
-  const [scheds, setScheds] = useState<any[]>([]);
+function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJobs, onEdit, onRetry }: any) {
+  const [status, setStatus] = useState<any>(null);
   const [msg, setMsg] = useState('');
-  const load = useCallback(async () => setScheds(await get('/api/schedules').catch(() => [])), []);
-  useEffect(() => { load(); }, [load]);
-  const T = (key: string, label: string) => (
-    <label className="fl check"><input type="checkbox" checked={features[key] === '1'}
-      onChange={e => setFeature(key, e.target.checked ? '1' : '0')} /> {label}</label>
-  );
+  const load = useCallback(async () => {
+    const s = await get(`/api/autopilot/status${channelId ? `?channel_id=${channelId}` : ''}`).catch(() => null);
+    setStatus(s);
+  }, [channelId]);
+  useEffect(() => { load(); const iv = setInterval(load, 15000); return () => clearInterval(iv); }, [load]);
+
+  const scheds = status?.schedules || [];
+  const runningJob = (jobs || []).find((j: any) => j.state === 'running');
+  const freqOf = (cfg: any) => cfg?.mode === 'weekly' ? 'weekly' : (cfg?.interval_hours === 24 ? 'daily' : cfg?.interval_hours === 48 ? 'every2' : 'custom');
+  const setFreq = async (s: any, preset: string) => {
+    const config = preset === 'weekly' ? { mode: 'weekly', weekday: 0, hour: 9 }
+      : preset === 'daily' ? { interval_hours: 24 }
+      : preset === 'every2' ? { interval_hours: 48 }
+      : { interval_hours: parseFloat(prompt('Every how many hours?') || '48') || 48 };
+    await post('/api/schedules', { channel_id: channelId || null, kind: s.kind, config, enabled: !!s.enabled });
+    toast('Schedule updated'); load();
+  };
+  const runNow = async (s: any) => {
+    await post(`/api/schedules/${s.id}/run-now`);
+    toast(`${s.label || s.kind} started now — watch progress here`);
+    setTimeout(load, 3000);
+  };
+  const nextProd = status?.next_production_at;
+  const inX = nextProd && now ? fmtDur(Math.max(0, nextProd - now / 1000)) : null;
+
   return (
     <section>
-      <h1>Autopilot</h1>
-      <p className="muted">Studies, researches, produces and publishes/exports on schedule — within these toggles. Sleeping Macs pause; cycles catch up once.</p>
-      <div className="panel form">
-        <h2>Feature toggles</h2>
-        {T('AUTOPILOT_ENABLED', 'Autopilot scheduler enabled')}
-        {T('AUTO_UPLOAD', 'Auto-upload (when YouTube connected; QC must pass)')}
-        <label className="fl">Visibility after upload
-          <select value={features.VISIBILITY || 'private'} onChange={e => setFeature('VISIBILITY', e.target.value)}>
-            <option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
-        <label className="fl">Research depth
-          <select value={features.RESEARCH_TIER || 'auto'} onChange={e => setFeature('RESEARCH_TIER', e.target.value)}>
-            <option value="auto">Auto (best available)</option><option value="heuristic">Local heuristic only</option>
-            <option value="rss-import">RSS + import (no key)</option><option value="api">API deep research</option></select></label>
-        <label className="fl">Brain
-          <select value={features.BRAIN_BOOST || 'auto'} onChange={e => setFeature('BRAIN_BOOST', e.target.value)}>
-            <option value="auto">Local first, cloud boost when key present</option><option value="local">Local only (MLX/template)</option><option value="cloud">Cloud-first free models</option></select></label>
-        {T('STRICT_FREE_MODE', 'STRICT_FREE_MODE — verified-free/local only')}
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn primary" onClick={async () => { const r = await post('/api/autopilot/tick'); setMsg(JSON.stringify(r)); toast('Due cycles run'); refresh(); }}><Play size={15} /> Run due cycles now</button>
-          <button className="btn danger" onClick={async () => { if (confirm('Emergency-stop Autopilot?')) { await post('/api/autopilot/emergency-stop'); toast('Autopilot stopped', 'info'); refresh(); } }}><OctagonX size={15} /> Emergency stop</button>
+      <h1>Auto mode</h1>
+      <p className="muted">The studio does the work itself, step by step: first it <strong>studies</strong> competitors and your channel, then it <strong>makes</strong> the best video, uploads/exports it, then <strong>reviews</strong> results and learns. You just watch progress here.</p>
+
+      <div className="panel" style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
+        <label className="fl check" style={{ fontSize: 16 }}>
+          <input type="checkbox" checked={features.AUTOPILOT_ENABLED === '1'} onChange={e => setFeature('AUTOPILOT_ENABLED', e.target.checked ? '1' : '0')} />
+          <strong>Autopilot {features.AUTOPILOT_ENABLED === '1' ? 'ON' : 'OFF'}</strong>
+        </label>
+        <span className="muted small">
+          {features.AUTOPILOT_ENABLED === '1'
+            ? (nextProd ? <>Next video ≈ {fmtDate(nextProd)}{inX ? ` (in ${inX})` : ''}</> : 'Working…')
+            : 'Turn on to let the studio run itself.'}
+        </span>
+        <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn primary" onClick={async () => { const r = await post('/api/autopilot/tick'); setMsg(JSON.stringify(r).slice(0, 400)); toast('Due cycles run now'); load(); refresh(); }}><Play size={15} /> Do everything due now</button>
+          <button className="btn danger" onClick={async () => { if (confirm('Emergency-stop Autopilot? Running productions are cancelled too.')) { await post('/api/autopilot/emergency-stop'); toast('Autopilot stopped', 'info'); refresh(); load(); } }}><OctagonX size={15} /> Emergency stop</button>
+        </span>
+      </div>
+      {msg && <p className="muted small">{msg}</p>}
+
+      {runningJob && (
+        <div className="panel" style={{ borderColor: 'var(--accent)' }}>
+          <h2>🎬 Making your next video now</h2>
+          <JobRow j={runningJob} onEdit={onEdit} onRetry={onRetry} now={now} live={liveJobs?.[runningJob.id]}
+            onCancel={async (id: string) => { await post(`/api/jobs/${id}/cancel`); toast('Cancelled', 'info'); refresh(); }} />
         </div>
-        {msg && <p className="muted small">{msg}</p>}
-      </div>
-      <div className="panel form">
-        <h2>Schedules</h2>
-        <label className="fl">Cycle kind<select id="schedKind"><option value="research">Research (poll competitors)</option><option value="production">Production (best queued idea)</option><option value="snapshots">Snapshots (learning)</option></select></label>
-        <label className="fl">Interval (hours)<input id="schedHours" type="number" defaultValue={48} min={1} /></label>
-        <button className="btn primary" onClick={async () => {
-          await post('/api/schedules', { channel_id: channelId || null, kind: (document.getElementById('schedKind') as HTMLSelectElement).value, config: { interval_hours: parseFloat((document.getElementById('schedHours') as HTMLInputElement).value || '48') }, enabled: true });
-          load(); toast('Schedule saved');
-        }}>Save schedule</button>
+      )}
+
+      <div className="panel">
+        <h2>The three automatic steps</h2>
+        {scheds.length === 0 && <p className="muted small">No cycles yet — they appear automatically after setup. Or use “Do everything due now” above.</p>}
         {scheds.map((s: any) => (
-          <div className="job" key={s.id}><strong>{s.kind}</strong> {s.enabled ? '● enabled' : '○ disabled'}
-            <div className="muted small">every {s.config?.interval_hours ?? '?'}h · last run {s.last_run_at ? fmtDate(s.last_run_at) : 'never'}</div></div>
+          <div className="job" key={s.id}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <strong>{s.label || s.kind}</strong>
+              <span className="muted small">
+                {s.enabled ? (s.next_run_at ? `next ≈ ${fmtDate(s.next_run_at)}` : 'due now') : 'off'}
+                {s.last_run_at ? ` · last ${fmtDate(s.last_run_at)}` : ' · never run'}
+              </span>
+            </div>
+            <div className="muted small">{s.description}</div>
+            {s.config?._last_outcome && <div className="muted small">last result: {String(s.config._last_outcome).slice(0, 180)}</div>}
+            <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <label className="fl check"><input type="checkbox" checked={!!s.enabled}
+                onChange={async e => { await post('/api/schedules', { channel_id: channelId || null, kind: s.kind, config: s.config, enabled: e.target.checked }); load(); }} /> on</label>
+              <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>Run
+                <select value={freqOf(s.config)} onChange={e => setFreq(s, e.target.value)} style={{ width: 190 }}>
+                  <option value="daily">Every day</option>
+                  <option value="every2">Every 2 days</option>
+                  <option value="weekly">Weekly — Mondays 09:00</option>
+                  <option value="custom">Custom hours…</option>
+                </select></label>
+              <button className="btn small primary" onClick={() => runNow(s)}><Play size={14} /> Do it now</button>
+            </div>
+          </div>
         ))}
-        {scheds.length === 0 && <EmptyState icon={Bot} text="No schedules — add research/production/snapshot cycles above." />}
       </div>
+
+      <div className="panel">
+        <h2>What the AI learned from your channel</h2>
+        {status?.learning?.best_video ? (<>
+          <p className="small">🏆 <strong>Best video:</strong> {status.learning.best_video.title} ({status.learning.best_video.latest_views} views)</p>
+          {status.learning.weakest_video && <p className="small">↘ <strong>Weakest:</strong> {status.learning.weakest_video.title} ({status.learning.weakest_video.latest_views} views) — the AI avoids repeating its mistakes.</p>}
+          {(status.learning.insights || []).map((x: string, i: number) => <p key={i} className="small">▸ {x}</p>)}
+          <p className="muted small">{status.experiments_decided || 0} experiments decided · {status.queue?.ideas_queued || 0} ideas queued{status.queue?.best_idea ? ` · next candidate: “${status.queue.best_idea.topic}” (${status.queue.best_idea.score})` : ''}</p>
+        </>) : (
+          <p className="muted small">No published-video data yet. Once videos are published (or you import a YouTube Studio CSV in Advanced research), the AI shows your best video, weakest video, and the mistakes it will not repeat here.</p>
+        )}
+      </div>
+
+      <details className="panel">
+        <summary style={{ cursor: 'pointer', fontWeight: 700 }}>Advanced toggles</summary>
+        <div className="form" style={{ marginTop: 12 }}>
+          <label className="fl check"><input type="checkbox" checked={features.AUTO_UPLOAD === '1'} onChange={e => setFeature('AUTO_UPLOAD', e.target.checked ? '1' : '0')} /> Auto-upload (when YouTube connected; QC must pass)</label>
+          <label className="fl">Visibility after upload
+            <select value={features.VISIBILITY || 'private'} onChange={e => setFeature('VISIBILITY', e.target.value)}>
+              <option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+          <label className="fl">Research depth
+            <select value={features.RESEARCH_TIER || 'auto'} onChange={e => setFeature('RESEARCH_TIER', e.target.value)}>
+              <option value="auto">Auto (best available)</option><option value="heuristic">Local heuristic only</option>
+              <option value="rss-import">RSS + import (no key)</option><option value="api">API deep research</option></select></label>
+          <label className="fl">Brain
+            <select value={features.BRAIN_BOOST || 'auto'} onChange={e => setFeature('BRAIN_BOOST', e.target.value)}>
+              <option value="auto">Local first, cloud boost when key present</option><option value="local">Local only (MLX/template)</option><option value="cloud">Cloud-first free models</option></select></label>
+          <label className="fl check"><input type="checkbox" checked={!!features.STRICT_FREE_MODE} onChange={e => setFeature('STRICT_FREE_MODE', e.target.checked ? '1' : '0')} /> STRICT_FREE_MODE — verified-free/local only</label>
+        </div>
+      </details>
     </section>
   );
 }

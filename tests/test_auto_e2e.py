@@ -72,3 +72,30 @@ def test_oauth_callback_route_exists():
     r = c.get("/oauth/callback")
     assert r.status_code == 200
     assert "Missing code" in r.text  # route exists (no 404); code exchange needs real Google flow
+
+
+def test_weekly_schedule_due_logic():
+    import datetime as dt
+    from studio.autopilot import schedule_due, next_run_at
+    # Wednesday 2026-12-16 12:00 local
+    now = dt.datetime(2026, 12, 16, 12, 0).timestamp()
+    cfg = {"mode": "weekly", "weekday": 0, "hour": 9}
+    mon = dt.datetime(2026, 12, 14, 9, 0).timestamp()
+    assert schedule_due(cfg, None, now) is True
+    assert schedule_due(cfg, mon + 3600, now) is False      # already ran this Monday
+    assert schedule_due(cfg, dt.datetime(2026, 12, 13, 10, 0).timestamp(), now) is True  # before Monday 09:00
+    nxt = next_run_at(cfg, mon + 3600, now)
+    assert abs(nxt - dt.datetime(2026, 12, 21, 9, 0).timestamp()) < 2
+
+
+def test_run_now_and_status_endpoints():
+    from fastapi.testclient import TestClient
+    from studio.server import app, store
+    c = TestClient(app)
+    ch = store.ensure_default_channel()
+    s = store.upsert_schedule(ch["id"], "research", {"interval_hours": 24}, enabled=True)
+    r = c.post(f"/api/schedules/{s['id']}/run-now")
+    assert r.status_code == 200 and r.json()["kind"] == "research"
+    st = c.get(f"/api/autopilot/status?channel_id={ch['id']}").json()
+    assert "schedules" in st and "queue" in st and "learning" in st
+    assert any(x["kind"] == "research" and x.get("next_run_at") for x in st["schedules"])

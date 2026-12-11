@@ -20,6 +20,50 @@ def is_due(last_run_at: float | None, interval_hours: float, now: float | None =
     return (now - last_run_at) >= interval_hours * 3600
 
 
+def _weekly_target(now: float, weekday: int = 0, hour: int = 9) -> float:
+    """Epoch of the most recent (weekday,hour) local time ≤ now. Mon=0..Sun=6 (weekday() convention)."""
+    import datetime as _dt
+    lt = _dt.datetime.fromtimestamp(now)
+    days_back = (lt.weekday() - weekday) % 7
+    cand = (lt - _dt.timedelta(days=days_back)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    if cand.timestamp() > now:
+        cand -= _dt.timedelta(days=7)
+    return cand.timestamp()
+
+
+def schedule_due(cfg: dict, last_run_at: float | None, now: float | None = None) -> bool:
+    now = now or time.time()
+    if (cfg or {}).get("mode") == "weekly":
+        if last_run_at is None:
+            return True
+        return last_run_at < _weekly_target(now, int(cfg.get("weekday", 0)), int(cfg.get("hour", 9)))
+    return is_due(last_run_at, float((cfg or {}).get("interval_hours", 48)), now)
+
+
+def next_run_at(cfg: dict, last_run_at: float | None, now: float | None = None) -> float | None:
+    now = now or time.time()
+    cfg = cfg or {}
+    if cfg.get("mode") == "weekly":
+        wd, hr = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9))
+        nxt = _weekly_target(now, wd, hr)
+        if nxt <= now:
+            nxt += 7 * 86400
+        if last_run_at is not None and last_run_at >= _weekly_target(now, wd, hr):
+            return nxt
+        return now if last_run_at is None else nxt
+    interval = float(cfg.get("interval_hours", 48)) * 3600
+    if last_run_at is None:
+        return now
+    return last_run_at + interval
+
+
+CYCLE_INFO = {
+    "research": ("Research", "Studies competitors and finds your next video ideas automatically."),
+    "production": ("Production", "Makes the best queued video, quality-checks it, then uploads or exports it."),
+    "snapshots": ("Review", "Checks how published videos perform (24 h / 7 d / 14 d / 30 d) and learns from results."),
+}
+
+
 class Autopilot:
     def __init__(self, store):
         self.store = store
@@ -139,6 +183,52 @@ class Autopilot:
         return {"cycle": "production", "skipped": "no queued idea >= 55 (quality over frequency) — see Activity for starvation alerts"}
 
     # -------------------------------------------------------------- tick --
+    def run_one(self, sched: dict, channel_id: str, pipeline_run=None) -> dict:
+        kind = sched["kind"]
+        if kind == "research":
+            return self.research_cycle(channel_id)
+        if kind == "snapshots":
+            return self.snapshot_cycle(channel_id)
+        if kind == "production" and pipeline_run is not None:
+            return self.production_cycle(channel_id, pipeline_run)
+        return {"skipped": f"no runner for {kind}"}
+
+    def status(self, channel_id: str) -> dict:
+        now = time.time()
+        schedules = []
+        next_prod = None
+        for s in self.store.list_schedules(channel_id):
+            cfg = s.get("config") or {}
+            nxt = next_run_at(cfg, s.get("last_run_at"), now) if s.get("enabled") else None
+            if s["kind"] == "production" and nxt:
+                next_prod = nxt
+            schedules.append({**s, "label": CYCLE_INFO.get(s["kind"], (s["kind"], ""))[0],
+                              "description": CYCLE_INFO.get(s["kind"], ("", ""))[1],
+                              "next_run_at": nxt})
+        ideas = [i for i in self.store.list_ideas(channel_id) if i.get("status") == "queued"]
+        best = max(ideas, key=lambda i: i.get("score") or 0) if ideas else None
+        learning = {}
+        try:
+            from .research_engine import analyze_performance
+            analysis = analyze_performance(self.store.list_videos(limit=200), self.store.list_snapshots())
+            with_views = [v for v in analysis["videos"] if v.get("latest_views") is not None]
+            learning = {
+                "best_video": (max(with_views, key=lambda v: v["latest_views"]) if with_views else None),
+                "weakest_video": (min(with_views, key=lambda v: v["latest_views"]) if with_views else None),
+                "insights": analysis["insights"][:3],
+                "videos_tracked": len(analysis["videos"]),
+            }
+        except Exception:
+            pass
+        exps = self.store.list_experiments(channel_id)
+        return {"enabled": self.store.feature("AUTOPILOT_ENABLED", "0") == "1",
+                "schedules": schedules,
+                "next_production_at": next_prod,
+                "queue": {"ideas_queued": len(ideas),
+                          "best_idea": ({"topic": best["topic"], "score": best.get("score")} if best else None)},
+                "learning": learning,
+                "experiments_decided": sum(1 for e in exps if e.get("decision"))}
+
     def tick(self, pipeline_run=None) -> dict:
         out = {}
         if self.store.feature("AUTOPILOT_ENABLED", "0") != "1":
@@ -150,19 +240,22 @@ class Autopilot:
                     continue
                 kind = sched["kind"]
                 cfg = sched.get("config") or {}
-                interval = float(cfg.get("interval_hours", 48))
-                if not is_due(sched.get("last_run_at"), interval, now):
+                if not schedule_due(cfg, sched.get("last_run_at"), now):
                     continue
                 self.store.touch_schedule(sched["id"])  # claim BEFORE work (idempotent)
                 try:
-                    if kind == "research":
-                        out[f"research:{ch['id']}"] = self.research_cycle(ch["id"])
-                    elif kind == "snapshots":
-                        out[f"snapshots:{ch['id']}"] = self.snapshot_cycle(ch["id"])
-                    elif kind == "production" and pipeline_run is not None:
-                        out[f"production:{ch['id']}"] = self.production_cycle(ch["id"], pipeline_run)
+                    result = self.run_one(sched, ch["id"], pipeline_run)
+                    out[f"{kind}:{ch['id']}"] = result
+                    outcome = str(result)[:300]
                 except Exception as e:
                     out[f"{kind}:{ch['id']}"] = {"error": str(e)}
+                    outcome = f"error: {e}"[:300]
+                # persist outcome for the UI (last outcome per schedule)
+                try:
+                    cfg2 = {**cfg, "_last_outcome": outcome, "_last_at": round(now, 1)}
+                    self.store.upsert_schedule(ch["id"], kind, cfg2, enabled=bool(sched.get("enabled")))
+                except Exception:
+                    pass
         return out
 
 
