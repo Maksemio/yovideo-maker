@@ -1107,7 +1107,7 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
               <div className="job">
                 <p className="muted small">No cycle schedule yet.</p>
                 <button className="btn primary" onClick={async () => {
-                  await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { interval_days: 2, hour: 18 }, enabled: features.AUTOPILOT_ENABLED === '1' });
+                  await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { interval_days: 2, hour: 18, minute: 0 }, enabled: true });
                   toast('Cycle schedule created: every 2 days at 18:00'); load();
                 }}>＋ Create schedule (every 2 days at 18:00)</button>
               </div>
@@ -1115,6 +1115,16 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
             {legacy.length > 0 && (
               <details style={{ marginTop: 12 }}>
                 <summary className="muted small" style={{ cursor: 'pointer' }}>Advanced: old per-step schedules ({legacy.length}) — they pause while the full cycle above is on. Delete them here if you don't want them.</summary>
+                <div style={{ margin: '8px 0' }}>
+                  <button className="btn small danger" onClick={async () => {
+                    if (confirm(`Delete ALL schedules for this channel (cycle + per-step)? Auto mode will then only run when you press Do it now.`)) {
+                      for (const s of [...legacy, ...(cyc ? [cyc] : [])]) {
+                        await api(`/api/schedules/${s.id}`, { method: 'DELETE' });
+                      }
+                      toast('All schedules deleted', 'info'); load();
+                    }
+                  }}>Delete all schedules</button>
+                </div>
                 {legacy.map((s: any) => (
                   <div className="job" key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                     <span><strong>{s.label || s.kind}</strong> <span className="muted small">{s.enabled ? 'on' : 'off'} · every {s.config?.interval_hours ?? '?'}h{s.last_run_at ? ` · last ${fmtDate(s.last_run_at)}` : ''}</span></span>
