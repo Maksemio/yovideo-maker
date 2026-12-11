@@ -7,3 +7,4 @@ os.environ.setdefault("STUDIO_TTS_PROVIDER", "mock")
 os.environ.setdefault("STUDIO_LLM_PROVIDER", "template")  # hermetic: never auto-load MLX in unit tests
 os.environ.setdefault("STUDIO_IMAGE_PROVIDER", "procedural")
 os.environ.setdefault("STUDIO_VERIFY_STT", "off")
+os.environ.setdefault("STUDIO_AUTO_INSTALL_MODELS", "0")

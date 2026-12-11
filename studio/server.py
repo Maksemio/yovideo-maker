@@ -30,6 +30,30 @@ store.recover_interrupted()
 pipeline = ProductionPipeline(store, store.data_dir)
 _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
+
+def _auto_install_models() -> None:
+    """Background: download this Mac's tier models on first server start after
+    install (user never manages installs manually; wizard is preferences-only).
+    Skipped under pytest and when STUDIO_AUTO_INSTALL_MODELS=0."""
+    import sys as _sys
+    if os.environ.get("STUDIO_AUTO_INSTALL_MODELS", "1") == "0" or "pytest" in _sys.modules:
+        return
+    try:
+        from .downloads import missing_tier_models, start_downloads
+        from .tiers import tier_for_ram
+        tier = tier_for_ram(hw.probe().total_ram_gb)
+        missing = missing_tier_models(store, tier)
+        if missing:
+            store.log_event("models_auto_install",
+                            f"Installing {len(missing)} tier models for this Mac ({tier}) in the background",
+                            actor="system")
+            start_downloads(missing, store)
+    except Exception:
+        pass
+
+
+threading.Thread(target=_auto_install_models, daemon=True).start()
+
 app = FastAPI(title="YoVideo Maker", version="0.1.0")
 
 # Quiet logs: startup/errors visible, per-request access spam suppressed
@@ -203,6 +227,26 @@ _dispatch_queued()
 @app.post("/api/produce")
 def produce(body: ProduceIn, request: Request):
     _check_token(request)
+    # Friendly gate: if real AI models are still installing, say so clearly
+    # instead of silently producing template/procedural fallbacks.
+    _llm_env = os.environ.get("STUDIO_LLM_PROVIDER", "auto")
+    _img_env = os.environ.get("STUDIO_IMAGE_PROVIDER", "auto")
+    _forced_builtin = _llm_env == "template" and _img_env == "procedural"
+    if not _forced_builtin:
+        try:
+            from .downloads import is_model_downloaded
+            from .tiers import tier_for_ram
+            _tier = tier_for_ram(_hardware_cached()["total_ram_gb"])
+            _core = [m for m in ("mlx-qwen3-8b-4bit", "mlx-qwen3-4b-4bit") if is_model_downloaded(m, store)]
+            _img = [m for m in ("flux.2-klein-4b", "dreamlike-photoreal-2.0") if is_model_downloaded(m, store)]
+            if not _core or not _img:
+                raise HTTPException(409, "AI models are still installing on this Mac — watch progress on the Dashboard "
+                                         "(Settings → Advanced → Models shows details). "
+                                         "You can prepare settings meanwhile; video creation unlocks automatically when downloads finish.")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     channel = store.get_channel(body.channel_id) if body.channel_id else store.ensure_default_channel()
     if not channel:
         raise HTTPException(404, "channel not found")

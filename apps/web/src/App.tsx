@@ -291,6 +291,7 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
         </div>
       )}
 
+      <ModelsInstalling />
       <div className="cards">
         {[
           ['Videos ready', String(done), `${videos.length} in library`],
@@ -339,6 +340,43 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
       </div>
       <ActivityFeed />
     </section>
+  );
+}
+
+function ModelsInstalling() {
+  const [jobs, setJobs] = useState<any[]>([]);
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      const js = await get('/api/downloads').catch(() => []);
+      if (!stop) setJobs(js || []);
+    };
+    tick();
+    const iv = setInterval(tick, 4000);
+    return () => { stop = true; clearInterval(iv); };
+  }, []);
+  const active = jobs.filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
+  const failed = jobs.filter((j: any) => j.status === 'failed');
+  if (active.length === 0 && failed.length === 0) return null;
+  const doneGb = active.reduce((a: number, j: any) => a + (j.downloaded_gb || 0), 0);
+  const totalGb = active.reduce((a: number, j: any) => a + (j.size_gb || 0), 0);
+  return (
+    <div className="panel" style={{ borderColor: 'var(--accent)' }}>
+      <h2><Download size={16} style={{ verticalAlign: -2 }} /> Installing AI models for your Mac{totalGb ? ` (${doneGb.toFixed(1)}/${totalGb.toFixed(1)} GB)` : ''}</h2>
+      <p className="muted small">This runs automatically in the background — you can set things up meanwhile. Video creation unlocks when the core models are ready.</p>
+      {active.map((j: any) => (
+        <div key={j.id} style={{ marginTop: 8 }}>
+          <div className="muted small" style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>{j.model_id}: {j.status} {j.downloaded_gb}/{j.size_gb} GB</span>
+            <button type="button" className="btn small ghost" onClick={async () => { await post(`/api/downloads/${j.id}/cancel`); toast('Cancelling download…'); }}>Cancel</button>
+          </div>
+          <Progress value={j.size_gb ? (j.downloaded_gb / j.size_gb) * 100 : 0} />
+        </div>
+      ))}
+      {failed.map((j: any) => (
+        <p key={j.id} className="small" style={{ color: 'var(--bad)' }}>⚠ {j.model_id} failed{j.error ? `: ${j.error}` : ''} — <button type="button" className="btn small ghost" onClick={async () => { await post('/api/downloads', { model_ids: [j.model_id] }); toast('Retrying download'); }}>Retry</button></p>
+      ))}
+    </div>
   );
 }
 
@@ -408,11 +446,8 @@ function VoiceSelect({ name, defaultValue, onChange }: { name?: string; defaultV
 
 /* ================= Wizard ================= */
 function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
-  const [tierData, setTierData] = useState<any>(null);
-  const [dlJobs, setDlJobs] = useState<any[]>([]);
-  const [selected, setSelected] = useState<string[]>([]);
-  // Controlled wizard state: survives step unmount/remount (old FormData read
-  // at save time saw only the last step and silently discarded earlier answers).
+  // Preferences only — models install automatically in the background
+  // (server boot + installer) and report progress on the Dashboard.
   const existing = channels.find((c: any) => c.id === channelId) || channels[0];
   const [form, setForm] = useState<any>({
     name: existing?.name || '', niche: existing?.niche || 'Psychological mystery & dark sci-fi stories', language: existing?.language || 'en',
@@ -423,16 +458,6 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   });
   const set = (k: string, v: any) => setForm((prev: any) => ({ ...prev, [k]: v }));
   const formRef = useRef<HTMLFormElement>(null);
-
-  useEffect(() => {
-    get('/api/tiers').then(t => {
-      setTierData(t);
-      const det = t.plans.find((p: any) => p.tier === t.detected_tier);
-      if (det) setSelected(det.models.map((m: any) => m.id));
-    }).catch(() => {});
-    const iv = setInterval(() => get('/api/downloads').then(setDlJobs).catch(() => {}), 4000);
-    return () => clearInterval(iv);
-  }, []);
 
   const saveAll = async (finish: boolean) => {
     const brand = { visual_style: form.visual_style, voice: form.voice, palette: form.palette,
@@ -457,12 +482,11 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
     refresh();
   };
 
-  const steps = ['Channel', 'Models for this Mac', 'Brand & voice', 'Autonomy'];
-  const det = tierData?.plans?.find((p: any) => p.tier === tierData.detected_tier);
+  const steps = ['Channel', 'Brand & voice', 'Autonomy'];
   return (
     <section>
       <h1>Setup Wizard</h1>
-      <p className="muted">Configure once. Every connection is optional and skippable — the studio works fully local.</p>
+      <p className="muted">Two minutes, once. AI models for your Mac install automatically in the background — you'll see progress on the Dashboard. Every connection is optional.</p>
       <div className="wiz-steps" role="tablist" aria-label="Wizard steps">
         {steps.map((s, i) => <button key={s} className={`step ${i === step ? 'on' : ''}`} onClick={() => setStep(i)}>{i + 1} · {s}</button>)}
       </div>
@@ -479,64 +503,13 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
             </select></label>
         </>)}
         {step === 1 && (<>
-          <h2>Which Mac do you have?</h2>
-          <p className="muted small">Detected <strong style={{ color: 'var(--text)' }}>{det ? det.label : '…'}</strong> — pick yours if that's wrong. Downloads run one at a time, are resumable, cancellable, and each model is tested on your Mac right after downloading.</p>
-          {tierData?.plans?.map((p: any) => {
-            const preset: Record<string, { name: string; desc: string }> = {
-              entry: { name: 'Low — 16 GB Air / Pro', desc: 'Lightweight brain + pictures. Best for shorter videos.' },
-              balanced: { name: 'Medium — 24 GB', desc: 'The sweet spot. Full quality, comfortable speed.' },
-              professional: { name: 'High — 32 GB Pro / Max', desc: 'Pro picture model (FLUX) + the full picture quality.' },
-              studio: { name: 'Studio — 48 GB+', desc: 'Everything, maximum quality and parallel rendering.' },
-            };
-            const meta = preset[p.tier] || { name: p.label, desc: '' };
-            const isDet = tierData.detected_tier === p.tier;
-            const selTotal = p.models.filter((m: any) => selected.includes(m.id)).reduce((a: number, m: any) => a + m.size_gb, 0);
-            return (
-              <div className="job" key={p.tier} style={{ borderColor: isDet ? 'var(--accent)' : undefined }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                  <strong>{meta.name}</strong>
-                  {isDet && <span className="badge ok">✓ your Mac</span>}
-                </div>
-                <div className="muted small">{meta.desc} · ≈{p.total_gb} GB total</div>
-                {p.models.map((m: any) => {
-                  const purpose: Record<string, string> = { llm: 'the writer brain', tts: 'the narrator voice', stt: 'speech checker', image: 'the pictures' };
-                  return (
-                    <label className="fl check" key={m.id}>
-                      <input type="checkbox" checked={selected.includes(m.id)}
-                        onChange={e => setSelected(s => e.target.checked ? [...s, m.id] : s.filter(x => x !== m.id))} />
-                      {purpose[m.kind] || m.kind} <span className="muted small">({m.id} · ~{m.size_gb} GB)</span>
-                    </label>
-                  );
-                })}
-                <div className="muted small">selected: ≈{selTotal.toFixed(1)} GB</div>
-              </div>
-            );
-          })}
-          <button type="button" className="btn primary" onClick={async () => {
-            const r = await post('/api/downloads', { model_ids: selected });
-            toast(`Started ${r.length} download(s) — one at a time, progress below`);
-          }}><Download size={16} /> Download selected models</button>
-          {dlJobs.map((j: any) => (
-            <div key={j.id} style={{ marginTop: 8 }}>
-              <div className="muted small" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>{j.model_id}: {j.status} {j.downloaded_gb}/{j.size_gb} GB</span>
-                {(j.status === 'downloading' || j.status === 'queued' || j.status === 'benchmarking') && (
-                  <button type="button" className="btn small ghost" onClick={async () => { await post(`/api/downloads/${j.id}/cancel`); toast('Cancelling…'); }}>Cancel</button>
-                )}
-              </div>
-              <Progress value={j.size_gb ? (j.downloaded_gb / j.size_gb) * 100 : 0} />
-              {j.error && <div className="small" style={{ color: 'var(--bad)' }}>{j.error}</div>}
-            </div>
-          ))}
-        </>)}
-        {step === 2 && (<>
           <h2>Brand &amp; voice</h2>
           <label className="fl">Visual style bible<input value={form.visual_style} onChange={e => set('visual_style', e.target.value)} placeholder="cinematic digital illustration, warm palette" /></label>
           <label className="fl">Voice
             <VoiceSelect defaultValue={form.voice} onChange={v => set('voice', v)} /></label>
           <label className="fl">Palette<input value={form.palette} onChange={e => set('palette', e.target.value)} placeholder="#5b8cff, #ffb86b" /></label>
         </>)}
-        {step === 3 && (<>
+        {step === 2 && (<>
           <h2>Autonomy &amp; publishing</h2>
           <label className="fl check"><input type="checkbox" checked={form.autopilot} onChange={e => set('autopilot', e.target.checked)} /> Enable Autopilot scheduler</label>
           <label className="fl check"><input type="checkbox" checked={form.autoupload} onChange={e => set('autoupload', e.target.checked)} /> Auto-upload when YouTube connected (QC must pass)</label>
@@ -547,7 +520,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
         </>)}
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
           <button type="button" className="btn" disabled={step === 0} onClick={() => setStep(Math.max(0, step - 1))}><ChevronLeft size={16} /> Back</button>
-          {step < 3
+          {step < 2
             ? <button type="button" className="btn primary" onClick={() => setStep(step + 1)}>Next <ChevronRight size={16} /></button>
             : <button type="button" className="btn primary" onClick={() => saveAll(true)}><Save size={16} /> Save setup &amp; open dashboard</button>}
           <button type="button" className="btn ghost" onClick={() => saveAll(false)}>Save draft</button>

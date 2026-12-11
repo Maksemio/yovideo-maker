@@ -1,6 +1,10 @@
 export async function api<T = any>(path: string, opts?: RequestInit): Promise<T> {
   const r = await fetch(path, opts);
-  if (!r.ok) throw new Error((await r.text()).slice(0, 400));
+  if (!r.ok) {
+    let msg = await r.text();
+    try { msg = JSON.parse(msg).detail || msg; } catch { /* plain text */ }
+    throw new Error(String(msg).slice(0, 400));
+  }
   return r.json();
 }
 export const get = <T = any>(p: string) => api<T>(p);

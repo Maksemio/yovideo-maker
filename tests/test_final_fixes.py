@@ -1,6 +1,9 @@
 import base64
 import io
 import wave
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 
 from fastapi.testclient import TestClient
 
@@ -78,3 +81,22 @@ def test_music_upload_and_listing(tmp_path):
     from studio.server import store as _store
     (_store.data_dir / "music" / "test-track.wav").unlink(missing_ok=True)
     (_store.data_dir / "music" / "test-track.wav.license.json").unlink(missing_ok=True)
+
+
+def test_produce_gate_blocks_until_models_ready(monkeypatch):
+    import studio.downloads as dl
+    monkeypatch.setattr(dl, "is_model_downloaded", lambda mid, store=None: False)
+    monkeypatch.delenv("STUDIO_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("STUDIO_IMAGE_PROVIDER", raising=False)
+    monkeypatch.setenv("STUDIO_LLM_PROVIDER", "auto")
+    monkeypatch.setenv("STUDIO_IMAGE_PROVIDER", "auto")
+    r = client.post("/api/produce", json={"topic": "How gravity works explained for beginners",
+                                          "niche": "science explained", "target_minutes": 1})
+    assert r.status_code == 409
+    assert "still installing" in r.json()["detail"]
+
+
+def test_wizard_has_no_model_step():
+    app_tsx = (ROOT / "apps/web/src/App.tsx").read_text()
+    assert "const steps = ['Channel', 'Brand & voice', 'Autonomy']" in app_tsx
+    assert "Which Mac do you have?" not in app_tsx

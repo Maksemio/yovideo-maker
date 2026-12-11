@@ -44,6 +44,27 @@ def _upd(store, job_id: str, **kw):
             pass
 
 
+def is_model_downloaded(model_id: str, store=None) -> bool:
+    """Present if benchmarked OK on this machine or ≥80% of expected size is in
+    the HF cache (download finished, benchmark may be pending)."""
+    if store is not None:
+        try:
+            b = store.latest_benchmarks().get(model_id)
+            if b and b.get("ok"):
+                return True
+        except Exception:
+            pass
+    spec = MODELS_BY_ID.get(model_id)
+    if not spec:
+        return False
+    return _cache_dir_size(spec["hf_repo"]) >= spec["size_gb"] * 0.8
+
+
+def missing_tier_models(store, tier: str) -> list[str]:
+    from .tiers import tier_plan
+    return [m["id"] for m in tier_plan(tier)["models"] if not is_model_downloaded(m["id"], store)]
+
+
 def _run(job_id: str, model_id: str, store) -> None:
     spec = MODELS_BY_ID[model_id]
     repo = spec["hf_repo"]
