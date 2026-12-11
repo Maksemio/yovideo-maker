@@ -160,6 +160,11 @@ def list_jobs(store=None) -> list[dict]:
             jobs = list(by_id.values())
         except Exception:
             pass
+    # Final cap for ALL rows (DB-merged historical rows recorded raw cache size,
+    # e.g. FLUX 23.7 GB on disk vs 16.0 GB expected pipeline size).
+    for j in jobs:
+        if j.get("size_gb") and (j.get("downloaded_gb") or 0) > j["size_gb"]:
+            j["downloaded_gb"] = j["size_gb"]
     return jobs
 
 
