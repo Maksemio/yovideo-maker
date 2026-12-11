@@ -27,7 +27,10 @@ die() { echo "ERROR: $*" >&2; echo "Fix the above and re-run ./install.sh (it's 
 say "YoVideo Maker — installer"
 OS="$(uname -s)"; ARCH="$(uname -m)"
 echo "OS=$OS ARCH=$ARCH"
-[ "$OS" = "Darwin" ] && [ "$ARCH" != "arm64" ] && echo "WARNING: Apple Silicon recommended; MLX models need arm64. Continuing anyway."
+if [ "$OS" = "Darwin" ] && [ "$ARCH" != "arm64" ]; then
+  echo "This system needs Apple Silicon (M1 or newer) for its local AI models. Intel Macs are not supported."
+  exit 1
+fi
 
 say "System tools"
 command -v uv >/dev/null 2>&1 || run "curl -LsSf https://astral.sh/uv/install.sh | sh"
@@ -48,13 +51,14 @@ EXTRA_FLAGS="--extra dev --extra mlx --extra kokoro --extra diffusers --extra wh
 echo "Extras: $EXTRA_FLAGS (tier-specific extras are a subset; installing all keeps later upgrades download-free)"
 run "uv sync $EXTRA_FLAGS" || die "uv sync failed (see output above)."
 [ "$DRY_RUN" = 1 ] || PLAN_JSON="$(.venv/bin/studio tiers-json 2>/dev/null || true)"
-TIER="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["detected_tier"])' 2>/dev/null || echo balanced)"
+TIER="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["detected_tier"])' 2>/dev/null || true)"
+[ -n "$TIER" ] || die "Could not read the tier plan from the app — run ./install.sh again after uv sync completes."
 TOTAL_GB="$(printf '%s' "$PLAN_JSON" | python3 -c 'import json,sys; print([p["total_gb"] for p in json.load(sys.stdin)["plans"] if p["tier"]=="'"$TIER"'"][0])' 2>/dev/null || echo '?')"
 echo "Detected tier: $TIER (recommended models ≈ ${TOTAL_GB} GB)"
 
 if [ "$WITH_MODELS" = 1 ] && [ "$DRY_RUN" = 0 ]; then
   FREE_GB=$(df -g . | awk 'NR==2{print $4}')
-  case "$TOTAL_GB" in ''|*[!0-9.]*) : ;; *) [ "$(echo "$FREE_GB < $TOTAL_GB + 8" | bc 2>/dev/null || echo 0)" = "1" ] && die "Not enough free disk: need ~${TOTAL_GB}GB models + 8GB headroom, have ${FREE_GB}GB. Free space or re-run with --no-models." ;; esac
+  python3 -c "import sys; sys.exit(0 if float($FREE_GB) >= float(${TOTAL_GB:-0}) + 8 else 1)" 2>/dev/null || die "Not enough free disk: need ~${TOTAL_GB}GB models + 8GB headroom, have ${FREE_GB}GB. Free space or re-run with --no-models."
 fi
 
 say "Frontend (React build)"

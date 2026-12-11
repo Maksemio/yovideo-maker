@@ -94,7 +94,7 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
     checks.append({"name": "duration_positive", "pass": dur > 0, "detail": f"{dur}s"})
     if target_minutes:
         exp = target_minutes * 60
-        checks.append({"name": "duration_vs_target", "pass": dur >= exp * 0.45,
+        checks.append({"name": "duration_vs_target", "pass": exp * 0.6 <= dur <= exp * 1.5,
                        "detail": f"actual {round(dur)}s vs target ~{round(exp)}s"})
     checks.append({"name": "resolution_ok", "pass": (info.get("width") or 0) >= int(target_width * 0.9),
                    "detail": f"{info.get('width')}x{info.get('height')} (target {target_width}w)"})
@@ -201,6 +201,43 @@ def assign_heard(bounds: list[tuple[float, float]], heard_words: list, full_text
     return out
 
 
+def split_beats(scenes: list[dict], beat_words: int = 34) -> list[dict]:
+    """Split long narration scenes into visual beats (shared by pipeline and
+    the script-edit endpoint so edited videos get the same panel rhythm)."""
+    out = []
+    for sc in scenes:
+        words = (sc.get("narration") or "").split()
+        if len(words) <= beat_words * 1.4:
+            out.append({**sc, "image_prompt": sc.get("visual_brief") or sc.get("image_prompt") or "",
+                        "transition": "crossfade", "beat": 0})
+            continue
+        sentences, cur = [], []
+        for w in words:
+            cur.append(w)
+            if w.rstrip('"').endswith((".", "!", "?")) and len(cur) >= beat_words // 2:
+                sentences.append(" ".join(cur)); cur = []
+        if cur:
+            sentences.append(" ".join(cur))
+        chunks, buf = [], []
+        for s in sentences:
+            if len(" ".join(buf).split()) + len(s.split()) > beat_words and buf:
+                chunks.append(" ".join(buf)); buf = [s]
+            else:
+                buf.append(s)
+        if buf:
+            chunks.append(" ".join(buf))
+        if len(chunks) < 2:  # punctuation-free long scene: hard-split by words
+            chunks = [" ".join(words[i:i + beat_words]) for i in range(0, len(words), beat_words)]
+        for bi, chunk in enumerate(chunks):
+            variant = "wide establishing view" if bi == 0 else ("closer detail view" if bi == 1 else "alternate angle, dramatic framing")
+            out.append({**sc, "narration": chunk,
+                        "image_prompt": f"{sc.get('visual_brief') or sc.get('image_prompt') or ''}, {variant}",
+                        "transition": "panel_cut", "beat": bi})
+    for i, sc in enumerate(out):
+        sc["index"] = i
+    return out
+
+
 # ------------------------------------------------------------- pipeline ---
 STAGES = ["research", "script", "factcheck", "storyboard", "images", "tts", "stt_verify", "render", "qc", "thumbnail"]
 
@@ -268,12 +305,24 @@ class ProductionPipeline:
             job = self.store.get_job(job_id)
         vdir = self.data_dir / "videos" / video_id
         vdir.mkdir(parents=True, exist_ok=True)
+        # attempt-aware timing: resumed stages must not absorb downtime/sleep
+        try:
+            cp = dict(cp)
+            cp["stage_started_at"] = round(_time.time(), 1)
+            cp["attempt_started_at"] = round(_time.time(), 1)
+            self.store.update_job(job_id, checkpoint=cp)
+            job = self.store.get_job(job_id)
+            cp = dict(job.get("checkpoint") or {})
+        except Exception:
+            pass
 
         try:
             # 1 research / idea gate ------------------------------------
             if "idea" not in cp:
+                cp = self._ckpt(job, stage="research")  # label BEFORE scoring work
+                job = self.store.get_job(job_id)
                 idea = score_idea(topic, niche, target_minutes)
-                cp = self._ckpt(job, stage="research", idea=idea)
+                cp = self._ckpt(job, idea=idea)
                 job = self.store.get_job(job_id)
                 _deep = payload.get("deep_score")
                 if idea["score"] < 55 and not (_deep and _deep >= 55) and not payload.get("force"):
@@ -318,7 +367,7 @@ class ProductionPipeline:
                 _expected = max(30, int(150 * target_minutes))
                 _w = _words(script)
                 _ratio = round(_w / _expected, 2) if _expected else 0
-                if (_ratio < 0.45 or _ratio > 1.8) and not isinstance(llm, prov.TemplateLLM):
+                if (_ratio < 0.6 or _ratio > 1.5) and not isinstance(llm, prov.TemplateLLM):
                     try:
                         _fix = llm.write_script(topic, niche, target_minutes * (1.0 / max(_ratio, 0.1)) if _ratio > 0 else target_minutes)
                         if abs(_words(_fix) / _expected - 1) < abs(_ratio - 1):
@@ -327,7 +376,7 @@ class ProductionPipeline:
                     except Exception:
                         pass
                 script["duration_check"] = {"words": _w, "expected_words": _expected,
-                                            "ratio": _ratio, "ok": 0.45 <= _ratio <= 1.8}
+                                            "ratio": _ratio, "ok": 0.6 <= _ratio <= 1.5}
                 # 2b fact-check: one repair pass on flagged scenes, then re-flag
                 _fictional = any(k in (niche + " " + topic).lower() for k in
                                  ("mystery", "sci-fi", "science fiction", "story", "stories", "fiction", "tale", "horror"))
@@ -367,41 +416,10 @@ class ProductionPipeline:
             # multiple visual beats so a 10-min video has 70+ panels, not 30
             # held stills — the direct fix for "images are not enough")
             if "storyboard" not in cp:
-                storyboard = []
-                beat_words = int(payload.get("beat_words") or 34)
-                for sc in cp["script"]["scenes"]:
-                    words = sc["narration"].split()
-                    if len(words) <= beat_words * 1.4:
-                        storyboard.append({**sc, "image_prompt": sc["visual_brief"],
-                                           "transition": "crossfade", "beat": 0})
-                        continue
-                    # split on sentence-ish boundaries into ~beat_words chunks
-                    sentences = []
-                    cur = []
-                    for w in words:
-                        cur.append(w)
-                        if w.endswith((".", "!", "?")) and len(cur) >= beat_words // 2:
-                            sentences.append(" ".join(cur)); cur = []
-                    if cur:
-                        sentences.append(" ".join(cur))
-                    chunks, buf = [], []
-                    for s in sentences:
-                        if len(" ".join(buf).split()) + len(s.split()) > beat_words and buf:
-                            chunks.append(" ".join(buf)); buf = [s]
-                        else:
-                            buf.append(s)
-                    if buf:
-                        chunks.append(" ".join(buf))
-                    for bi, chunk in enumerate(chunks):
-                        variant = "wide establishing view" if bi == 0 else ("closer detail view" if bi == 1 else "alternate angle, dramatic framing")
-                        storyboard.append({
-                            **sc, "narration": chunk,
-                            "image_prompt": f"{sc['visual_brief']}, {variant}",
-                            "transition": "panel_cut", "beat": bi,
-                        })
-                for i, sc in enumerate(storyboard):
-                    sc["index"] = i
-                cp = self._ckpt(job, stage="storyboard", storyboard=storyboard)
+                cp = self._ckpt(job, stage="storyboard")  # label BEFORE split/enhance work
+                job = self.store.get_job(job_id)
+                storyboard = split_beats(cp["script"]["scenes"], int(payload.get("beat_words") or 34))
+                cp = self._ckpt(job, storyboard=storyboard)
                 job = self.store.get_job(job_id)
 
             # 4 images: batch prompt-engineering (one brain call), small-gen +
@@ -414,6 +432,8 @@ class ProductionPipeline:
             _style_bible = (_brand or {}).get("visual_style", "") if isinstance(_brand, dict) else ""
             enhanced = cp.get("enhanced_prompts")
             if enhanced is None:
+                cp = self._ckpt(job, stage="images")  # label BEFORE prompt-enhancement LLM call
+                job = self.store.get_job(job_id)
                 try:
                     _llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
                     _briefs = [sc["image_prompt"] for sc in cp["storyboard"]]
@@ -440,12 +460,13 @@ class ProductionPipeline:
                 img_path = vdir / f"scene_{sc['index']:04d}.png"
                 prov_used = getattr(img_provider, "id", "procedural-pillow")
                 prompt = enhanced.get(str(sc["index"])) or sc["image_prompt"]
-                gen_info = {"gen": f"{gen_w}x{gen_h}", "target": f"{target_w}x{target_h}"}
+                gen_info = {"gen": f"{gen_w}x{gen_h}", "target": f"{target_w}x{target_h}",
+                            "seed": prov.stable_seed(prompt)}
                 try:
                     try:
-                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h)
+                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h, seed=prov.stable_seed(prompt))
                     except TypeError:
-                        img_provider.generate(prompt, raw_path)
+                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h)
                 except Exception:
                     # guaranteed fallback: never fail a whole video on one provider
                     prov.ProceduralImageProvider().generate(sc["image_prompt"], raw_path)
@@ -510,6 +531,8 @@ class ProductionPipeline:
 
             # 5b STT verification: transcribe real narration, compare to script
             if "stt_verify" not in cp:
+                cp = self._ckpt(job, stage="stt_verify")  # label BEFORE the Whisper pass
+                job = self.store.get_job(job_id)
                 import os as _os
                 want = _os.environ.get("STUDIO_VERIFY_STT", "auto")
                 use_whisper = want == "mlx-whisper" or (
@@ -602,7 +625,8 @@ class ProductionPipeline:
                 _mus = {**(channel.get("brand_json", {}).get("music") or {} if isinstance(channel.get("brand_json"), dict) else {}),
                         **(payload.get("music") or {})}
                 _music_arg = True
-                _mood = _mus.get("mood") or "calm"
+                _niche_l = (niche + " " + topic).lower()
+                _mood = _mus.get("mood") or ("dark" if any(k in _niche_l for k in ("dark", "mystery", "noir", "horror", "sci-fi")) else "calm")
                 _music_info = {"mode": "generated", "mood": _mood}
                 if _mus.get("mode") == "off":
                     _music_arg = False; _music_info = {"mode": "off"}
@@ -645,12 +669,17 @@ class ProductionPipeline:
                           target_minutes=target_minutes)
             _fc = cp["script"].get("factcheck") or {}
             _fact_ok = not _fc.get("flags")
-            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and "mock" not in tts_used.lower())
+            _dur_ok = bool((cp["script"].get("duration_check") or {}).get("ok", True))
+            _audio_providers = {str(a.get("provider") or "") for a in tts_assets.values()}
+            _mock_present = any("mock" in p.lower() for p in _audio_providers)
+            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and _dur_ok and not _mock_present)
             cp = self._ckpt(job, stage="qc", qc=qc)
             job = self.store.get_job(job_id)
             stage_timings["render_qc"] = round(_time.time() - _t_start, 1)
 
             # 8 thumbnail studio + metadata -------------------------------
+            cp = self._ckpt(job, stage="thumbnail")  # label BEFORE thumbnail/metadata work
+            job = self.store.get_job(job_id)
             title = cp["script"]["topic"]
             stills = [Path(a["image"]) for a in scene_assets]
             from . import render as _rm

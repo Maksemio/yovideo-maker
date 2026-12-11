@@ -2,6 +2,7 @@
 Run: `studio serve` or `python -m studio.server` (port 8765)."""
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time as _time
@@ -66,6 +67,8 @@ class ProduceIn(BaseModel):
     resolution: str | None = None
     captions: dict | None = None
     music: dict | None = None
+    voice: str | None = None
+    beat_words: int | None = None
 
 
 class SettingsIn(BaseModel):
@@ -207,6 +210,7 @@ def produce(body: ProduceIn, request: Request):
         "topic": body.topic, "niche": body.niche or channel.get("niche"),
         "target_minutes": body.target_minutes, "force": body.force,
         "resolution": body.resolution, "captions": body.captions, "music": body.music,
+        "voice": body.voice, "beat_words": body.beat_words,
     })
     threading.Thread(target=_run_job, args=(job["id"],), daemon=True).start()
     return {"job_id": job["id"], "channel_id": channel["id"], "status": "queued"}
@@ -567,9 +571,35 @@ def publish(video_id: str, request: Request):
 @app.get("/api/youtube/status")
 def youtube_status():
     yt = YouTubeProvider(store)
-    return {"connected": yt.connected(), "has_client_id": bool(yt.client_id),
-            "features": "simulator",
-            "note": "Connect with your own Google Desktop OAuth client; until then publishing uses the local simulator."}
+    conn = yt.connected()
+    return {"connected": conn, "has_client_id": bool(yt.client_id),
+            "features": "youtube" if conn else "simulator",
+            "quota_units_today": int(float(store.get_setting("YT_QUOTA_UNITS", "0") or 0)),
+            "quota_date": store.get_setting("YT_QUOTA_DATE", ""),
+            "note": ("Connected — uploads go to YouTube." if conn else
+                     "Connect with your own Google Desktop OAuth client; until then publishing uses the local simulator.")}
+
+
+@app.post("/api/youtube/analytics/refresh")
+def yt_analytics_refresh(request: Request):
+    """Pull real Analytics + per-video stats into snapshots."""
+    _check_token(request)
+    yt = YouTubeProvider(store)
+    if not yt.connected():
+        raise HTTPException(400, "YouTube not connected")
+    out = {"channel": yt.fetch_analytics(28)}
+    ext_ids = {}
+    for rec in store.list_publish_records():
+        if rec["status"] == "uploaded" and rec.get("external_id"):
+            ext_ids[rec["external_id"]] = rec["video_id"]
+    if ext_ids:
+        stats = yt.fetch_video_stats(list(ext_ids.keys()))
+        for ext, vid in ext_ids.items():
+            if ext in stats:
+                store.add_snapshot(vid, "api", stats[ext], source="youtube-analytics-api")
+        out["videos_updated"] = len(stats)
+    store.log_event("analytics_refresh", "YouTube analytics refreshed", actor="user", detail=out)
+    return out
 
 
 class YtAuthIn(BaseModel):
@@ -699,6 +729,8 @@ def health_full():
                        "jobs": len(jobs), "failed_jobs": sum(1 for j in jobs if j["state"] == "failed"),
                        "competitors": len(store.list_competitors()), "ideas": len(store.list_ideas())},
             "data_dir": str(store.data_dir), "data_size_gb": round(data_bytes / 1e9, 3),
+            "youtube_quota": {"units_today": int(float(store.get_setting("YT_QUOTA_UNITS", "0") or 0)),
+                              "date": store.get_setting("YT_QUOTA_DATE", ""), "default_limit": 10000},
             "free_disk_gb": round(_sh.disk_usage(str(store.data_dir)).free / 1e9, 1),
             "features": features()}
 
@@ -746,10 +778,8 @@ def edit_script(job_id: str, body: ScriptEditIn, request: Request):
         sc.setdefault("index", i)
         new_scenes.append(sc)
     script["scenes"] = new_scenes
-    storyboard = []
-    for sc in new_scenes:
-        storyboard.append({**sc, "image_prompt": sc.get("visual_brief") or sc.get("image_prompt") or "",
-                           "transition": "crossfade"})
+    from .pipeline import split_beats
+    storyboard = split_beats(new_scenes, int((j.get("payload") or {}).get("beat_words") or 34))
     cp["script"] = script
     cp["storyboard"] = storyboard
     def _unchanged(idx, fields):
@@ -781,15 +811,28 @@ def regen_image(job_id: str, idx: int, request: Request):
     sb = cp.get("storyboard") or []
     if idx >= len(sb):
         raise HTTPException(404, "scene not found")
-    from .providers import get_image_provider, ProceduralImageProvider
+    from .providers import get_image_provider, ProceduralImageProvider, get_upscaler, stable_seed
     vdir = store.data_dir / "videos" / cp.get("video_id", "")
     img_path = vdir / f"scene_{idx:04d}.png"
+    raw_path = vdir / f"scene_{idx:04d}_raw.png"
     provider = get_image_provider(store=store)
+    _brand = (store.get_channel(j["channel_id"]) or {}).get("brand_json") or {}
+    _prompt = (cp.get("enhanced_prompts") or {}).get(str(idx)) or sb[idx]["image_prompt"]
+    _vid = store.get_video(cp.get("video_id", "")) or {}
+    _res = (_vid.get("metadata") or {}).get("resolution") or "1280x720"
     try:
-        provider.generate(sb[idx]["image_prompt"], img_path)
-        used = getattr(provider, "id", "diffusers")
+        _tw, _th = (int(x) for x in _res.lower().split("x"))
     except Exception:
-        ProceduralImageProvider().generate(sb[idx]["image_prompt"], img_path)
+        _tw, _th = 1280, 720
+    try:
+        try:
+            provider.generate(_prompt, raw_path, width=1024, height=576, seed=stable_seed(_prompt))
+        except TypeError:
+            provider.generate(_prompt, raw_path, width=1024, height=576)
+        used = getattr(provider, "id", "diffusers")
+        get_upscaler().upscale(raw_path, _tw, _th, img_path)
+    except Exception:
+        ProceduralImageProvider().generate(sb[idx]["image_prompt"], img_path, width=_tw, height=_th)
         used = "procedural-pillow (fallback)"
     # invalidate downstream render so a retry re-composites with the new image
     assets = [a for a in cp.get("scene_assets", []) if a.get("index") != idx]
@@ -851,6 +894,18 @@ def _resolve_media(p: str | None) -> Path | None:
     return None
 
 
+class EstimateIn(BaseModel):
+    target_minutes: float = 5.0
+    resolution: str = "1280x720"
+    beat_words: int = 34
+
+
+@app.post("/api/estimate")
+def estimate_ep(body: EstimateIn):
+    from .estimate import estimate
+    return estimate(store, body.target_minutes, body.resolution, body.beat_words)
+
+
 @app.get("/api/events/stream")
 def events_stream():
     """SSE: enriched job snapshots (stage, progress, elapsed, ETA) every 2s."""
@@ -860,14 +915,48 @@ def events_stream():
     def _eta(job):
         cp = job.get("checkpoint") or {}
         prog = cp.get("progress") or {}
+        stage = cp.get("stage")
+        stage_elapsed = max(0.0, _time.time() - float(cp.get("stage_started_at") or job.get("updated_at") or _time.time()))
+        eta = eta_lo = eta_hi = None
+        # current countable stage: own-rate extrapolated (skip first unit: includes model load)
+        keymap = {"images": ("images_done", "images_total"), "tts": ("tts_done", "tts_total"),
+                  "render": ("render_done", "render_total")}
+        if stage in keymap:
+            dk, tk = keymap[stage]
+            done_n, total_n = prog.get(dk) or 0, prog.get(tk) or 0
+            if total_n:
+                if done_n >= 2:
+                    rate = stage_elapsed / done_n
+                    rem = rate * (total_n - done_n)
+                else:
+                    rem = stage_elapsed + (total_n - done_n) * 10
+                eta = int(rem)
+                eta_lo, eta_hi = int(rem * 0.8), int(rem * 1.3)
+        # future stages via calibrated estimator priors
+        try:
+            from .estimate import estimate as _est
+            payload = job.get("payload") or {}
+            est = _est(store, float(payload.get("target_minutes") or 1.0),
+                       str(payload.get("resolution") or "1280x720"))
+            order = ["research", "script", "factcheck", "storyboard", "images", "tts", "stt_verify", "render", "qc", "thumbnail"]
+            fut = 0.0; fut_hi = 0.0
+            if stage in order:
+                for sname in order[order.index(stage) + 1:]:
+                    lohi = est["stages_sec"].get(sname, [0, 0])
+                    fut += (lohi[0] + lohi[1]) / 2
+                    fut_hi += lohi[1]
+            if eta is not None:
+                eta = int(eta + fut)
+                eta_lo = int((eta_lo or eta) + fut * 0.8)
+                eta_hi = int((eta_hi or eta) + fut_hi)
+            elif stage:
+                eta = int(fut); eta_lo = int(fut * 0.7); eta_hi = int(fut_hi)
+        except Exception:
+            pass
         elapsed = max(0.0, _time.time() - (job.get("created_at") or _time.time()))
-        eta = None
-        done = prog.get("images_done") or prog.get("tts_done") or prog.get("render_done")
-        total = prog.get("images_total") or prog.get("tts_total") or prog.get("render_total")
-        if done and total and done > 0:
-            eta = round(elapsed / done * (total - done))
-        return {"id": job["id"], "state": job["state"], "stage": cp.get("stage"),
+        return {"id": job["id"], "state": job["state"], "stage": stage,
                 "progress": prog, "elapsed_sec": round(elapsed), "eta_sec": eta,
+                "eta_range": [eta_lo, eta_hi] if eta is not None else None,
                 "updated_at": job.get("updated_at"), "topic": (job.get("payload") or {}).get("topic")}
 
     def gen():
@@ -933,6 +1022,16 @@ def media_subs(video_id: str):
     raise HTTPException(404, "subs not found")
 
 
+@app.get("/api/voices")
+def voices():
+    from .providers import list_kokoro_voices
+    mac = [{"id": "say:Samantha", "name": "Samantha", "provider": "say", "language": "American", "gender": "female"},
+           {"id": "say:Daniel", "name": "Daniel", "provider": "say", "language": "British", "gender": "male"},
+           {"id": "say:Karen", "name": "Karen", "provider": "say", "language": "Australian", "gender": "female"},
+           {"id": "say:Alex", "name": "Alex", "provider": "say", "language": "American", "gender": "male"}]
+    return {"kokoro": list_kokoro_voices(), "macos": mac}
+
+
 @app.get("/api/music")
 def music_library():
     mdir = store.data_dir / "music"
@@ -940,10 +1039,47 @@ def music_library():
     tracks = []
     for p in sorted(mdir.iterdir()):
         if p.suffix.lower() in (".wav", ".mp3", ".ogg", ".m4a", ".flac"):
-            tracks.append({"name": p.name, "path": str(p), "size_kb": p.stat().st_size // 1024})
+            note = ""
+            side = p.with_suffix(p.suffix + ".license.json")
+            if side.exists():
+                try:
+                    note = json.loads(side.read_text()).get("license_note", "")
+                except Exception:
+                    note = ""
+            tracks.append({"name": p.name, "size_kb": p.stat().st_size // 1024, "license_note": note})
     from .render import MUSIC_MOODS
     return {"tracks": tracks, "generated_moods": list(MUSIC_MOODS),
             "note": "Generated beds are original synthesis (monetization-safe). Imported tracks: provenance is your responsibility."}
+
+
+class MusicUploadIn(BaseModel):
+    name: str
+    data_b64: str
+    license_note: str = ""
+
+
+@app.post("/api/music/upload")
+def music_upload(body: MusicUploadIn, request: Request):
+    _check_token(request)
+    import base64 as _b64
+    from pathlib import Path as _P
+    safe = _P(body.name).name
+    if _P(safe).suffix.lower() not in (".wav", ".mp3", ".ogg", ".m4a", ".flac"):
+        raise HTTPException(400, "unsupported audio extension")
+    try:
+        raw = _b64.b64decode(body.data_b64, validate=True)
+    except Exception:
+        raise HTTPException(400, "invalid base64 data")
+    if len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(400, "file too large (max 30 MB)")
+    mdir = store.data_dir / "music"
+    mdir.mkdir(parents=True, exist_ok=True)
+    dest = mdir / safe
+    dest.write_bytes(raw)
+    (mdir / (safe + ".license.json")).write_text(json.dumps(
+        {"license_note": body.license_note, "source": "user-upload", "file": safe}))
+    store.log_event("music_uploaded", f"Music track added: {safe}", actor="user")
+    return {"ok": True, "name": safe, "size_kb": len(raw) // 1024}
 
 
 class TtsPreviewIn(BaseModel):

@@ -53,13 +53,28 @@ class Autopilot:
                 "ok": sum(1 for r in results if r.get("ok")), "ideas_created": created, "results": results}
 
     def snapshot_cycle(self, channel_id: str) -> dict:
-        """Create due checkpoints (24h/7d/14d/30d) per rendered video from
-        whatever metrics exist (imported/API). Local-only videos get a
-        'local' snapshot recording that no external metrics were available."""
+        """Create due checkpoints (24h/7d/14d/30d) per published video.
+        With YouTube connected these carry REAL stats (Data API); otherwise
+        they are honestly labelled local placeholders."""
         now = time.time()
         created = 0
         checkpoints = [("24h", 24), ("7d", 7 * 24), ("14d", 14 * 24), ("30d", 30 * 24)]
         existing = {(s["video_id"], s["checkpoint"]) for s in self.store.list_snapshots()}
+        # optional real stats, fetched once
+        api_stats: dict = {}
+        try:
+            from .publishing import YouTubeProvider
+            _yt = YouTubeProvider(self.store)
+            if _yt.connected():
+                ext_ids = {}
+                for rec in self.store.list_publish_records():
+                    if rec["status"] == "uploaded" and rec.get("external_id"):
+                        ext_ids[rec["external_id"]] = rec["video_id"]
+                if ext_ids:
+                    by_ext = _yt.fetch_video_stats(list(ext_ids.keys()))
+                    api_stats = {ext_ids[e]: s for e, s in by_ext.items() if e in ext_ids}
+        except Exception:
+            api_stats = {}
         for v in self.store.list_videos(limit=500):
             if v.get("channel_id") not in (None, channel_id):
                 continue
@@ -73,10 +88,14 @@ class Autopilot:
                 continue
             for name, hrs in checkpoints:
                 if now - born >= hrs * 3600 and (v["id"], name) not in existing:
-                    self.store.add_snapshot(v["id"], name,
-                                            {"status_at_checkpoint": v.get("status"),
-                                             "quality_score": v.get("quality_score"),
-                                             "note": "no external metrics source connected/imported for this checkpoint"},
+                    real = api_stats.get(v["id"])
+                    if real:
+                        self.store.add_snapshot(v["id"], name, real, source="youtube-analytics-api")
+                    else:
+                        self.store.add_snapshot(v["id"], name,
+                                                {"status_at_checkpoint": v.get("status"),
+                                                 "quality_score": v.get("quality_score"),
+                                                 "note": "no external metrics source connected/imported for this checkpoint"},
                                             source="autopilot-local")
                     created += 1
         return {"cycle": "snapshots", "created": created}

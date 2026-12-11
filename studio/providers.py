@@ -62,7 +62,7 @@ class TemplateLLM:
     def write_script(self, topic: str, niche: str, target_minutes: float, tone: str = "clear and engaging") -> dict:
         # ~150 wpm narration. Scenes of ~35-50 words => 8-20s scenes.
         total_words = int(150 * target_minutes)
-        per_scene = 42
+        per_scene = 34  # template bodies average ~27-34 words; 42 underst delivered length
         n_scenes = max(3, min(120, round(total_words / per_scene)))
         sections = [
             ("The hook", f"{topic} — most people get this wrong, and by the end of this video you'll see exactly why it matters."),
@@ -110,6 +110,7 @@ Rules:
 - Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
 - NEVER invent statistics, dates, quotations or named studies. If you state a fact, it must be common knowledge; otherwise phrase as explanation/question.
 - Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (always "static" — movement comes from panel cuts and atmosphere, not camera zooms).
+- Consistency: if a character or place recurs, describe them with IDENTICAL words every time (same age, hair, outfit, features). Keep compositions wide with breathing room and leave the bottom of frame clear for captions.
 - Return ONLY a JSON object: {{"scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"static"}}], "claims": ["any factual claim made, verbatim"]}}
 No markdown fences, no commentary."""
 
@@ -188,16 +189,17 @@ class OpenRouterProvider:
         self.last_models = free
         return free
 
-    def complete(self, model_id: str, messages: list[dict], pricing: dict | None = None) -> str:
+    def complete(self, model_id: str, messages: list[dict], pricing: dict | None = None,
+                 max_tokens: int = 4096) -> str:
         # With no pricing proof under strict mode, refuse: unknown price == not free.
         assert_free(model_id, pricing, self.strict_free)
         if not self.api_key:
-            raise ProviderUnavailable("OpenRouter key not set (env STUDIO_OPENROUTER_KEY).")
+            raise ProviderUnavailable("OpenRouter key not set (connect it in Settings).")
         import httpx
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        with httpx.Client(timeout=120, headers=headers) as c:
+        with httpx.Client(timeout=300, headers=headers) as c:
             r = c.post("https://openrouter.ai/api/v1/chat/completions",
-                       json={"model": model_id, "messages": messages}, headers=headers)
+                       json={"model": model_id, "messages": messages, "max_tokens": max_tokens}, headers=headers)
             r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
 
@@ -220,7 +222,7 @@ class OpenRouterProvider:
         text = self.complete(model["id"], [
             {"role": "system", "content": "You output only valid JSON."},
             {"role": "user", "content": script_prompt(topic, niche, target_minutes)},
-        ], pricing=model["pricing"])
+        ], pricing=model["pricing"], max_tokens=int(min(16384, 340 * target_minutes + 1024)))
         script = parse_script_json(text, topic, niche, f"openrouter:{model['id']}")
         return script
 
@@ -262,9 +264,9 @@ class MLXLLMProvider:
         return generate(model, tokenizer, prompt=text_prompt, max_tokens=max_tokens, verbose=False)
 
     def write_script(self, topic: str, niche: str, target_minutes: float) -> dict:
-        need = int(260 * target_minutes) + 512  # narration + visual briefs headroom
+        need = int(340 * target_minutes) + 1024  # narration+briefs+JSON at real token rates
         text = self.generate_text(script_prompt(topic, niche, target_minutes),
-                                  max_tokens=max(1024, min(8192, need)))
+                                  max_tokens=max(2048, min(16384, need)))
         return parse_script_json(text, topic, niche, f"mlx:{self.model_id}")
 
 
@@ -320,6 +322,12 @@ class ProceduralImageProvider:
         return out_path
 
 
+def stable_seed(text: str) -> int:
+    """Deterministic seed (sha256) — identical prompts reproduce identical
+    images across runs/processes. Python's hash() is randomized per process."""
+    return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16) & 0x7FFFFFFF
+
+
 class DiffusersImageProvider:
     """FLUX.2-klein / SDXL via Diffusers on MPS. Gated: raises with install
     instructions until optional deps exist, and is only auto-selected after
@@ -356,24 +364,30 @@ class DiffusersImageProvider:
         self._device = device
         return pipe
 
-    def generate(self, prompt: str, out_path: Path, width: int = 1024, height: int = 576) -> Path:
+    def generate(self, prompt: str, out_path: Path, width: int = 1024, height: int = 576,
+                 seed: int | None = None) -> Path:
         import torch
         pipe = self._load_pipe()
-        generator = torch.Generator(device=self._device).manual_seed(abs(hash(prompt)) % (2**31))
-        if "klein" in self.model_id.lower():
-            # distilled FLUX.2-klein: 4 steps, guidance 1.0 (per HF model card)
+        generator = torch.Generator(device=self._device).manual_seed(
+            seed if seed is not None else stable_seed(prompt))
+        if "klein" in self.model_id.lower() or "flux" in self.model_id.lower():
+            # distilled FLUX.2-klein / FLUX-family: 4 steps, guidance 1.0 (per HF model card)
             steps, guidance = 4, 1.0
+            extra: dict = {}
         elif "turbo" in self.model_id.lower() or "schnell" in self.model_id.lower():
             steps, guidance = 4, 1.0
+            extra = {}
         else:  # classic SDXL/SD1.5 fine-tunes
-            steps, guidance = 25, 7.5
+            steps, guidance = 16, 7.0
             width, height = 1024, 576
+            extra = {"negative_prompt": ("photorealistic, 3d render, cgi, blurry, deformed, "
+                                         "extra limbs, watermark, text, letters, logo, low quality")}
         kwargs = dict(prompt=prompt, width=width, height=height, num_inference_steps=steps,
-                      guidance_scale=guidance, generator=generator)
+                      guidance_scale=guidance, generator=generator, **extra)
         try:
             image = pipe(**kwargs).images[0]
         except TypeError:
-            kwargs.pop("guidance_scale", None)
+            kwargs.pop("guidance_scale", None); kwargs.pop("negative_prompt", None)
             image = pipe(**kwargs).images[0]
         out_path.parent.mkdir(parents=True, exist_ok=True)
         image.save(out_path)
@@ -455,12 +469,47 @@ def _probe_duration(path: Path) -> float | None:
         return None
 
 
+def list_kokoro_voices() -> list[dict]:
+    """Enumerate the installed Kokoro catalog (voice .pt files in the package),
+    falling back to the known catalog. Grouped by language/gender for pickers."""
+    names: list[str] = []
+    try:
+        import kokoro as _k
+        pkg = Path(_k.__file__).resolve().parent
+        names = sorted(p.stem for p in pkg.rglob("*.pt"))
+    except Exception:
+        names = []
+    if not names:
+        names = ["af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole",
+                 "af_nova", "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric", "am_fenrir",
+                 "am_liam", "am_michael", "am_onyx", "am_puck", "am_santa", "bf_alice", "bf_emma",
+                 "bf_isabella", "bf_lily", "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
+                 "ef_dora", "em_alex", "em_santa", "ff_siwis", "hf_alpha", "hf_beta", "hm_omega", "hm_riley",
+                 "if_sara", "im_nicola", "jf_alpha", "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo",
+                 "pf_dora", "pm_alex", "pm_santa", "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
+                 "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang"]
+    lang_names = {"a": "American", "b": "British", "e": "Spanish", "f": "French", "h": "Hindi",
+                  "i": "Italian", "j": "Japanese", "p": "Portuguese", "z": "Mandarin"}
+    out = []
+    for n in names:
+        lang = n[0] if n else "a"
+        gender = "female" if len(n) > 1 and n[1] == "f" else ("male" if len(n) > 1 and n[1] == "m" else "?")
+        out.append({"id": f"kokoro:{n}", "name": n, "provider": "kokoro",
+                    "language": lang_names.get(lang, lang), "gender": gender})
+    return out
+
+
 class KokoroTTSProvider:
-    """Quality local TTS (Apache-2.0, 82M params). Gated on optional install."""
+    """Quality local TTS (Apache-2.0, 82M params). Gated on optional install.
+    lang_code derives from the voice prefix when not given explicitly
+    (a=US, b=British, e=Spanish, f=French, h=Hindi, i=Italian, j=Japanese,
+    p=Portuguese, z=Mandarin) — British voices finally load the right G2P."""
     id = "kokoro-82m"
 
-    def __init__(self, voice: str = "af_heart", lang_code: str = "a"):
-        self.voice, self.lang_code = voice, lang_code
+    def __init__(self, voice: str = "af_heart", lang_code: str | None = None, speed: float = 1.0):
+        self.voice = voice
+        self.lang_code = lang_code or (voice[0] if voice and voice[0].lower() in "abefhijpz" else "a")
+        self.speed = speed
         self._pipe = None
 
     def synthesize(self, text: str, out_path: Path) -> dict:
@@ -478,7 +527,11 @@ class KokoroTTSProvider:
         pipe = self._pipe
         out_path.parent.mkdir(parents=True, exist_ok=True)
         chunks = []
-        for _, _, audio in pipe(text, voice=self.voice):
+        try:
+            gen = pipe(text, voice=self.voice, speed=self.speed)
+        except TypeError:
+            gen = pipe(text, voice=self.voice)
+        for _, _, audio in gen:
             chunks.append(audio)
         if not chunks:
             raise ProviderUnavailable("Kokoro produced no audio.")
@@ -569,6 +622,8 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm) -> dict[int,
     listing = "\n".join(f"{i}: {b}" for i, b in enumerate(briefs))
     prompt = (f"You are a prompt engineer for an image model. For each numbered scene brief, "
               f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style, no text in image). "
+              f"Recurring characters/places MUST be described with identical wording in every prompt. "
+              f"Wide compositions with breathing room; keep the bottom of frame clear for captions. "
               f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}.\n{listing}\n"
               'Return ONLY a JSON object mapping index-as-string to prompt, e.g. {"0": "...", "1": "..."}.')
     try:
@@ -710,16 +765,16 @@ def get_tts_provider(store=None, brand: dict | None = None) -> object:
     rate = int(brand.get("voice_rate") or 175)
     if voice.startswith("kokoro:"):
         v = voice.split(":", 1)[1]
-        key = f"kokoro:{v}"
+        key = f"kokoro:{v}:{brand.get('voice_speed', 1.0)}"
         if key not in _LLM_SINGLETONS:
-            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=v)
+            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=v, speed=float(brand.get("voice_speed") or 1.0))
         return _LLM_SINGLETONS[key]
     if voice.startswith("say:"):
         return MacSayTTSProvider(voice=voice.split(":", 1)[1], rate_wpm=rate)
     if voice and "_" in voice and " " not in voice:
-        key = f"kokoro:{voice}"
+        key = f"kokoro:{voice}:{brand.get('voice_speed', 1.0)}"
         if key not in _LLM_SINGLETONS:
-            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=voice)
+            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=voice, speed=float(brand.get("voice_speed") or 1.0))
         return _LLM_SINGLETONS[key]
     if voice and " " not in voice and voice[:1].isupper():
         return MacSayTTSProvider(voice=voice, rate_wpm=rate)

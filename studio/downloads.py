@@ -82,11 +82,12 @@ def _run(job_id: str, model_id: str, store) -> None:
 
 
 def start_downloads(model_ids: list[str], store) -> list[dict]:
+    """Sequential downloads (one at a time): predictable bandwidth/RAM on
+    small Macs; each is benchmarked before the next starts."""
     out = []
-    for mid in model_ids:
-        if mid not in MODELS_BY_ID:
-            continue
-        # dedupe: don't start a second download for an active model
+    valid = [m for m in model_ids if m in MODELS_BY_ID]
+    jobs_created = []
+    for mid in valid:
         with _lock:
             active = any(j["model_id"] == mid and j["status"] in ("queued", "downloading", "benchmarking")
                          for j in _jobs.values())
@@ -102,8 +103,16 @@ def start_downloads(model_ids: list[str], store) -> list[dict]:
                 store.upsert_download_job(jid, mid, "queued", 0.0, job["size_gb"])
             except Exception:
                 pass
-        threading.Thread(target=_run, args=(jid, mid, store), daemon=True).start()
+        jobs_created.append((jid, mid))
         out.append(job)
+    if jobs_created:
+        def _seq():
+            for jid, mid in jobs_created:
+                if jid in _cancelled:
+                    _upd(store, jid, status="cancelled")
+                    continue
+                _run(jid, mid, store)
+        threading.Thread(target=_seq, daemon=True).start()
     return out
 
 

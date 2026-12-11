@@ -361,6 +361,45 @@ function EmptyState({ icon: Icon, text, action, actionLabel }: any) {
   );
 }
 
+/* Shared voice picker: full Kokoro catalog + macOS voices, with preview playback */
+function VoiceSelect({ name, defaultValue, onChange }: { name?: string; defaultValue?: string; onChange?: (v: string) => void }) {
+  const [voices, setVoices] = useState<any>({ kokoro: [], macos: [] });
+  const [val, setVal] = useState(defaultValue || '');
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => { get('/api/voices').then(setVoices).catch(() => {}); }, []);
+  useEffect(() => { setVal(defaultValue || ''); }, [defaultValue]);
+  const preview = async () => {
+    try {
+      setPlaying(true);
+      const r = await post('/api/tts/preview', { voice: val || 'kokoro:af_heart' });
+      const audio = new Audio(r.url + '?t=' + Date.now());
+      audio.onended = () => setPlaying(false);
+      audio.onerror = () => setPlaying(false);
+      await audio.play();
+      toast(`Preview: ${r.provider}`);
+    } catch (e: any) { toast(e.message, 'err'); setPlaying(false); }
+  };
+  const groups = [
+    ...(['American', 'British', 'Spanish', 'French', 'Hindi', 'Italian', 'Japanese', 'Portuguese', 'Mandarin'].map(lang => ({
+      label: `Kokoro — ${lang}`, items: (voices.kokoro || []).filter((v: any) => v.language === lang),
+    }))),
+    { label: 'macOS voices', items: voices.macos || [] },
+  ].filter(g => g.items.length);
+  return (
+    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+      <select name={name} value={val} onChange={e => { setVal(e.target.value); onChange?.(e.target.value); }} style={{ flex: 1 }}>
+        <option value="">Auto (best available)</option>
+        {groups.map(g => (
+          <optgroup key={g.label} label={g.label}>
+            {g.items.map((v: any) => <option key={v.id} value={v.id}>{v.name}{v.gender ? ` (${v.gender})` : ''}</option>)}
+          </optgroup>
+        ))}
+      </select>
+      <button type="button" className="btn small" onClick={preview} disabled={playing} aria-label="Preview voice"><Play size={14} /> {playing ? '…' : 'Preview'}</button>
+    </div>
+  );
+}
+
 /* ================= Wizard ================= */
 function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   const [tierData, setTierData] = useState<any>(null);
@@ -434,42 +473,61 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
             </select></label>
         </>)}
         {step === 1 && (<>
-          <h2>Models for this Mac {det && <span className="muted small">— {det.label}, ≈{det.total_gb} GB recommended set</span>}</h2>
-          <p className="muted small">Downloaded only if you confirm. Resumable, cancellable, benchmarked after download. System tools (FFmpeg etc.) come from <code>./install.sh</code>.</p>
-          {tierData?.plans?.map((p: any) => (
-            <div className="job" key={p.tier}>
-              <strong>{p.label}</strong> <span className="muted small">≈{p.total_gb} GB</span>
-              {p.models.map((m: any) => (
-                <label className="fl check" key={m.id}>
-                  <input type="checkbox" checked={selected.includes(m.id)}
-                    onChange={e => setSelected(s => e.target.checked ? [...s, m.id] : s.filter(x => x !== m.id))} />
-                  {m.id} <span className="muted small">(~{m.size_gb} GB)</span>
-                </label>
-              ))}
-            </div>
-          ))}
+          <h2>Which Mac do you have?</h2>
+          <p className="muted small">Detected <strong style={{ color: 'var(--text)' }}>{det ? det.label : '…'}</strong> — pick yours if that's wrong. Downloads run one at a time, are resumable, cancellable, and each model is tested on your Mac right after downloading.</p>
+          {tierData?.plans?.map((p: any) => {
+            const preset: Record<string, { name: string; desc: string }> = {
+              entry: { name: 'Low — 16 GB Air / Pro', desc: 'Lightweight brain + pictures. Best for shorter videos.' },
+              balanced: { name: 'Medium — 24 GB', desc: 'The sweet spot. Full quality, comfortable speed.' },
+              professional: { name: 'High — 32 GB Pro / Max', desc: 'Pro picture model (FLUX) + the full picture quality.' },
+              studio: { name: 'Studio — 48 GB+', desc: 'Everything, maximum quality and parallel rendering.' },
+            };
+            const meta = preset[p.tier] || { name: p.label, desc: '' };
+            const isDet = tierData.detected_tier === p.tier;
+            const selTotal = p.models.filter((m: any) => selected.includes(m.id)).reduce((a: number, m: any) => a + m.size_gb, 0);
+            return (
+              <div className="job" key={p.tier} style={{ borderColor: isDet ? 'var(--accent)' : undefined }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <strong>{meta.name}</strong>
+                  {isDet && <span className="badge ok">✓ your Mac</span>}
+                </div>
+                <div className="muted small">{meta.desc} · ≈{p.total_gb} GB total</div>
+                {p.models.map((m: any) => {
+                  const purpose: Record<string, string> = { llm: 'the writer brain', tts: 'the narrator voice', stt: 'speech checker', image: 'the pictures' };
+                  return (
+                    <label className="fl check" key={m.id}>
+                      <input type="checkbox" checked={selected.includes(m.id)}
+                        onChange={e => setSelected(s => e.target.checked ? [...s, m.id] : s.filter(x => x !== m.id))} />
+                      {purpose[m.kind] || m.kind} <span className="muted small">({m.id} · ~{m.size_gb} GB)</span>
+                    </label>
+                  );
+                })}
+                <div className="muted small">selected: ≈{selTotal.toFixed(1)} GB</div>
+              </div>
+            );
+          })}
           <button type="button" className="btn primary" onClick={async () => {
             const r = await post('/api/downloads', { model_ids: selected });
-            toast(`Started ${r.length} download(s) — progress below`);
+            toast(`Started ${r.length} download(s) — one at a time, progress below`);
           }}><Download size={16} /> Download selected models</button>
           {dlJobs.map((j: any) => (
-            <div key={j.id}><div className="muted small">{j.model_id}: {j.status} {j.downloaded_gb}/{j.size_gb} GB</div>
-              <Progress value={j.size_gb ? (j.downloaded_gb / j.size_gb) * 100 : 0} /></div>
+            <div key={j.id} style={{ marginTop: 8 }}>
+              <div className="muted small" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>{j.model_id}: {j.status} {j.downloaded_gb}/{j.size_gb} GB</span>
+                {(j.status === 'downloading' || j.status === 'queued' || j.status === 'benchmarking') && (
+                  <button type="button" className="btn small ghost" onClick={async () => { await post(`/api/downloads/${j.id}/cancel`); toast('Cancelling…'); }}>Cancel</button>
+                )}
+              </div>
+              <Progress value={j.size_gb ? (j.downloaded_gb / j.size_gb) * 100 : 0} />
+              {j.error && <div className="small" style={{ color: 'var(--bad)' }}>{j.error}</div>}
+            </div>
           ))}
         </>)}
         {step === 2 && (<>
           <h2>Brand &amp; voice</h2>
           <label className="fl">Visual style bible<input value={form.visual_style} onChange={e => set('visual_style', e.target.value)} placeholder="cinematic digital illustration, warm palette" /></label>
           <label className="fl">Voice
-            <select value={form.voice} onChange={e => set('voice', e.target.value)}>
-              <option value="">Auto (best available)</option>
-              <option value="kokoro:af_heart">Kokoro — warm female (af_heart)</option>
-              <option value="kokoro:am_adam">Kokoro — male (am_adam)</option>
-              <option value="kokoro:bf_emma">Kokoro — British female (bf_emma)</option>
-              <option value="kokoro:bm_george">Kokoro — British male (bm_george)</option>
-              <option value="say:Samantha">macOS Samantha</option>
-              <option value="say:Daniel">macOS Daniel (British)</option>
-            </select></label>
+            <VoiceSelect defaultValue={form.voice} onChange={v => set('voice', v)} /></label>
           <label className="fl">Palette<input value={form.palette} onChange={e => set('palette', e.target.value)} placeholder="#5b8cff, #ffb86b" /></label>
         </>)}
         {step === 3 && (<>
@@ -523,6 +581,16 @@ function CreateView({ channelId, go, features, setFeature, refresh, jobs, onEdit
 function Studio({ channelId, go }: any) {
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  const [estMin, setEstMin] = useState(5);
+  const [estRes, setEstRes] = useState('1280x720');
+  const [est, setEst] = useState<any>(null);
+  useEffect(() => {
+    const t = setTimeout(() => {
+      post('/api/estimate', { target_minutes: estMin, resolution: estRes })
+        .then(setEst).catch(() => setEst(null));
+    }, 350);
+    return () => clearTimeout(t);
+  }, [estMin, estRes]);
   return (
     <section>
       <h1>AI Studio</h1>
@@ -543,12 +611,18 @@ function Studio({ channelId, go }: any) {
       }}>
         <label className="fl">Video topic<input name="topic" required placeholder="Why the Moon has phases, explained for beginners" /></label>
         <label className="fl">Niche<input name="niche" placeholder="science explained" /></label>
-        <label className="fl">Length (minutes)<input name="minutes" type="number" step="0.5" min="0.5" defaultValue={5} /></label>
+        <label className="fl">Length (minutes)<input name="minutes" type="number" step="0.5" min="0.5" defaultValue={5} onChange={e => setEstMin(parseFloat(e.target.value) || 5)} /></label>
         <label className="fl">Output resolution
-          <select name="resolution" defaultValue="1280x720">
+          <select name="resolution" defaultValue="1280x720" onChange={e => setEstRes(e.target.value)}>
             <option value="1280x720">720p</option><option value="1920x1080">1080p</option>
             <option value="2560x1440">1440p</option><option value="3840x2160">4K</option>
           </select></label>
+        {est && (
+          <div className="job" aria-live="polite">
+            <strong>Estimated time on this Mac: ≈{fmtDur(est.total_sec_range[0])} – {fmtDur(est.total_sec_range[1])}</strong>
+            <div className="muted small">≈{est.beats} panels · {est.words} words · images ≈{fmtDur(est.stages_sec.images[0])}–{fmtDur(est.stages_sec.images[1])} · render ≈{fmtDur(est.stages_sec.render[0])}–{fmtDur(est.stages_sec.render[1])}</div>
+          </div>
+        )}
         <label className="fl check"><input type="checkbox" name="force" /> Force even if idea score is weak</label>
         <label className="fl">Captions
           <select name="caption_mode" defaultValue="burned">
@@ -558,18 +632,14 @@ function Studio({ channelId, go }: any) {
         <label className="fl">Caption style
           <select name="caption_preset" defaultValue="classic">
             <option value="classic">Classic box</option><option value="pop">Bold pop (highlight)</option>
-            <option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option>
+            <option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option>
           </select></label>
         <label className="fl">Voice (this video)
-          <select name="voice" defaultValue="">
-            <option value="">Channel default / auto</option>
-            <option value="kokoro:af_heart">Kokoro warm female</option><option value="kokoro:am_adam">Kokoro male</option>
-            <option value="kokoro:bf_emma">Kokoro British female</option><option value="say:Samantha">macOS Samantha</option>
-          </select></label>
+          <VoiceSelect name="voice" /></label>
         <label className="fl">Music mood
           <select name="music_mood" defaultValue="calm">
             <option value="calm">Calm</option><option value="upbeat">Upbeat</option><option value="cinematic">Cinematic</option>
-            <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="off">No music</option>
+            <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="dark">Dark / Tension</option><option value="inspirational">Inspirational</option><option value="off">No music</option>
           </select></label>
         <button className="btn primary" type="submit" disabled={busy}>{busy ? 'Queuing…' : <><Zap size={16} /> Produce video</>}</button>
         <p className="muted">{msg}</p>
@@ -871,7 +941,7 @@ function Library({ videos, refresh }: any) {
             )}
             <h3 style={{ marginTop: 12 }}>{v.title || v.topic}</h3>
             <div className="muted small">{v.status}{v.quality_score != null ? ` · QC ${v.quality_score}` : ''}{v.duration_sec ? ` · ${Math.round(v.duration_sec)}s` : ''}</div>
-            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider}){pubs[v.id].url ? <> · <a href={pubs[v.id].url} target="_blank" rel="noopener">watch ↗</a></> : ''}</div>}
+            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider}){pubs[v.id].provider === 'simulator' && <span className="badge warn" style={{ marginLeft: 6 }}>SIMULATED — not on YouTube</span>}{pubs[v.id].url ? <> · <a href={pubs[v.id].url} target="_blank" rel="noopener">watch ↗</a></> : ''}</div>}
             {v.path && <video controls preload="metadata" src={`/media/${v.id}/final.mp4`} />}
             <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
               <button className="btn small" onClick={() => setDetail(v)}>Detail &amp; QC</button>
@@ -1032,6 +1102,53 @@ function Health({ go, onRetry }: any) {
   );
 }
 
+/* ================= Music library (in-app import + select) ================= */
+function MusicLibrary({ channelId, channels, refresh }: any) {
+  const [tracks, setTracks] = useState<any[]>([]);
+  const [moods, setMoods] = useState<string[]>([]);
+  const [licenseNote, setLicenseNote] = useState('');
+  const ch = channels?.find((c: any) => c.id === channelId) || channels?.[0];
+  const load = useCallback(async () => {
+    const r = await get('/api/music').catch(() => ({ tracks: [], generated_moods: [] }));
+    setTracks(r.tracks || []); setMoods(r.generated_moods || []);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const upload = async (file: File) => {
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+      await post('/api/music/upload', { name: file.name, data_b64: btoa(bin), license_note: licenseNote });
+      toast(`Track added: ${file.name}`); load();
+    } catch (e: any) { toast(e.message, 'err'); }
+  };
+  const setDefault = async (track: string | null) => {
+    if (!ch) return;
+    const brand = { ...(ch.brand_json || {}), music: track ? { mode: 'import', track } : { mode: 'generated', mood: 'calm' } };
+    await patch(`/api/channels/${ch.id}`, { brand });
+    toast(track ? `Default music: ${track}` : 'Default music: generated'); refresh();
+  };
+  return (
+    <div className="panel form">
+      <h2>Music library</h2>
+      <p className="muted small">Generated moods are original synthesis — safe to monetize. Uploaded tracks stay yours: note the licence, we record provenance.</p>
+      <label className="fl">License note for uploads<input value={licenseNote} onChange={e => setLicenseNote(e.target.value)} placeholder="e.g. YouTube Audio Library — title / my own recording" /></label>
+      <label className="fl">Add your music<input type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac" onChange={e => { const f = e.target.files?.[0]; if (f) upload(f); }} /></label>
+      {tracks.length === 0 && <p className="muted small">No imported tracks yet — generated music is used by default.</p>}
+      {tracks.map((t: any) => (
+        <div className="job" key={t.name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span><strong>{t.name}</strong> <span className="muted small">· {t.size_kb} KB{t.license_note ? ` · ${t.license_note}` : ''}</span></span>
+          <button className="btn small" type="button" onClick={() => setDefault(t.name)}>Use as channel default</button>
+        </div>
+      ))}
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span className="muted small">Generated moods:</span>
+        {moods.map(m => <span key={m} className="pill">{m}</span>)}
+      </div>
+    </div>
+  );
+}
+
 /* ================= Settings ================= */
 function Settings({ channels, channelId, features, setFeature, refresh, go, onRetry }: any) {
   const ch = channels.find((c: any) => c.id === channelId) || channels[0];
@@ -1078,12 +1195,7 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
         <label className="fl">Language<input name="language" defaultValue={ch?.language || 'en'} /></label>
         <label className="fl">Visual style bible<input name="visual_style" defaultValue={ch?.brand_json?.visual_style || ''} /></label>
         <label className="fl">Voice
-          <select name="voice" defaultValue={ch?.brand_json?.voice || ''}>
-            <option value="">Auto (best available)</option>
-            <option value="kokoro:af_heart">Kokoro — warm female</option><option value="kokoro:am_adam">Kokoro — male</option>
-            <option value="kokoro:bf_emma">Kokoro — British female</option><option value="kokoro:bm_george">Kokoro — British male</option>
-            <option value="say:Samantha">macOS Samantha</option><option value="say:Daniel">macOS Daniel</option>
-          </select></label>
+          <VoiceSelect name="voice" defaultValue={ch?.brand_json?.voice || ''} /></label>
         <label className="fl">Palette<input name="palette" defaultValue={ch?.brand_json?.palette || ''} /></label>
         <label className="fl">Caption mode (channel default)
           <select name="caption_mode" defaultValue={ch?.brand_json?.captions?.mode || 'burned'}>
@@ -1091,12 +1203,12 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
           </select></label>
         <label className="fl">Caption style
           <select name="caption_preset" defaultValue={ch?.brand_json?.captions?.preset || 'classic'}>
-            <option value="classic">Classic box</option><option value="pop">Bold pop</option><option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option>
+            <option value="classic">Classic box</option><option value="pop">Bold pop</option><option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option>
           </select></label>
         <label className="fl">Music mood (channel default)
           <select name="music_mood" defaultValue={ch?.brand_json?.music?.mood || 'calm'}>
             <option value="calm">Calm</option><option value="upbeat">Upbeat</option><option value="cinematic">Cinematic</option>
-            <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="off">No music</option>
+            <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="dark">Dark / Tension</option><option value="inspirational">Inspirational</option><option value="off">No music</option>
           </select></label>
         <label className="fl check"><input type="checkbox" defaultChecked={!!ch?.locked}
           onChange={async e => { if (ch) { await patch(`/api/channels/${ch.id}`, { locked: e.target.checked }); toast(e.target.checked ? 'Niche locked' : 'Niche unlocked', 'info'); refresh(); } }} /> Lock niche (Autopilot rejects off-niche topics)</label>
@@ -1187,11 +1299,13 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
         <button className="btn small danger" type="button" onClick={async () => { await post('/api/openrouter/disconnect'); toast('OpenRouter disconnected', 'info'); loadOr(); }}>Disconnect OpenRouter</button>
       </div>
 
-      <div className="panel">
+      <div className="panel form">
         <h2>Setup</h2>
         <p className="muted small">The wizard only appears on first run. Re-run it any time to redo channel, models, brand, or autonomy.</p>
         <button className="btn" type="button" onClick={() => go?.('wizard')}><Wand2 size={15} /> Run setup wizard again</button>
       </div>
+
+      <MusicLibrary channelId={channelId} channels={channels} refresh={refresh} />
 
       <details className="panel">
         <summary style={{ cursor: 'pointer', fontWeight: 700 }}>Advanced — research, analytics, models &amp; health (optional)</summary>

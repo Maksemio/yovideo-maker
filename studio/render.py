@@ -76,10 +76,10 @@ def ass_timestamp(sec: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def caption_chunks(scene: dict) -> list[dict]:
+def caption_chunks(scene: dict, max_chars: int = 72, max_dur: float = 2.8) -> list[dict]:
     """Split scene narration into timed caption chunks covering ALL words.
     Uses word_timings [{word,start,end}] (scene-relative) when present,
-    else proportional timing. Chunk = up to ~2 lines / ~2.5s window."""
+    else proportional timing. Karaoke preset passes smaller windows."""
     words = scene.get("subtitle", "").split()
     if not words:
         return []
@@ -95,12 +95,13 @@ def caption_chunks(scene: dict) -> list[dict]:
         triples = [(w, i * per, (i + 1) * per) for i, w in enumerate(words)]
     chunks, cur, cur_start, cur_end = [], [], triples[0][1], triples[0][2]
     for w, s, e in triples:
+        # break BEFORE exceeding bounds (old code overshot by one word)
+        if cur and (len(" ".join(cur)) + len(w) + 1 > max_chars or (e - cur_start) >= max_dur):
+            chunks.append({"text": " ".join(cur), "start": round(cur_start, 3),
+                           "duration": round(max(cur_end - cur_start, 0.4), 3)})
+            cur, cur_start = [], s
         cur.append(w)
         cur_end = e
-        if len(" ".join(cur)) >= 72 or (e - cur_start) >= 2.8:
-            chunks.append({"text": " ".join(cur), "start": round(cur_start, 3),
-                           "duration": round(max(e - cur_start, 0.4), 3)})
-            cur, cur_start = [], e
     if cur:
         chunks.append({"text": " ".join(cur), "start": round(cur_start, 3),
                        "duration": round(max(cur_end - cur_start, 0.4), 3)})
@@ -129,6 +130,8 @@ CAPTION_PRESETS = {
     "pop": {"pill": True, "stroke": 0, "uppercase": True, "highlight_last": True},
     "classic": {"pill": True, "stroke": 0, "uppercase": False, "highlight_last": False},
     "lower_third": {"pill": True, "stroke": 0, "uppercase": False, "highlight_last": False},
+    "karaoke": {"pill": True, "stroke": 0, "uppercase": True, "highlight_last": True},
+    "cinematic": {"pill": False, "stroke": 2, "uppercase": False, "highlight_last": False, "letterbox": True},
 }
 
 
@@ -148,6 +151,8 @@ def caption_png(text: str, out_path: Path, width: int, height: int, style: dict 
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     fsize = int(merged.get("font_size") or max(24, height // 20))
+    if merged.get("font_size_scale"):
+        fsize = int(fsize * float(merged["font_size_scale"]))
     font = caption_font(fsize)
     line_h = int(fsize * 1.25)
     max_w = int(width * 0.84)
@@ -185,7 +190,15 @@ def caption_png(text: str, out_path: Path, width: int, height: int, style: dict 
     return out_path
 
 
-def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int = 720) -> Path:
+def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int = 720,
+              style: dict | None = None) -> Path:
+    style = style or {}
+    _preset = CAPTION_PRESETS.get(style.get("preset", "classic"), {})
+    _scale = float(style.get("font_size_scale") or 1.0)
+    _fsize = int(max(24, height // 20) * _scale)
+    _align = 5 if style.get("position") == "center" else 2
+    _upper = bool(_preset.get("uppercase") or style.get("uppercase"))
+    _karaoke = style.get("preset") == "karaoke"
     def esc(t: str) -> str:
         return t.replace("\\", "\\\\").replace("{", r"\{").replace("}", r"\}")
     lines = [
@@ -194,13 +207,15 @@ def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
         " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow,"
         " Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,Inter,{max(28, height // 20)},&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,36,1",
+        f"Style: Default,Inter,{_fsize},&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,{_align},40,40,36,1",
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     for sc in scenes:
-        for ch in caption_chunks(sc):
+        chunks = caption_chunks(sc, max_chars=20, max_dur=1.4) if _karaoke else caption_chunks(sc)
+        for ch in chunks:
             start = sc.get("start", 0) + ch["start"]
-            lines.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(start + ch['duration'])},Default,,0,0,0,,{esc(ch['text'])}")
+            txt = esc(ch["text"].upper() if _upper else ch["text"])
+            lines.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(start + ch['duration'])},Default,,0,0,0,,{txt}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     return out_path
@@ -222,7 +237,14 @@ _MUSIC_MOODS = {
     "corporate": {"chord_dur": 2.5, "layers": ("pad", "arp"), "gain": 0.15,
                   "progressions": [[[261.63, 329.63, 392], [220, 261.63, 329.63], [174.61, 220, 261.63], [196, 246.94, 293.66]]]},
     "lofi": {"chord_dur": 3.0, "layers": ("pad", "arp"), "gain": 0.14,
-             "progressions": [[[196, 246.94, 293.66], [220, 261.63, 329.63], [174.61, 220, 261.63], [164.81, 207.65, 246.94]]]},
+             "progressions": [[[196, 246.94, 293.66], [220, 261.63, 329.63], [174.61, 220, 261.63], [164.81, 207.65, 246.94]],
+                              [[146.83, 174.61, 220], [164.81, 196, 246.94], [196, 246.94, 293.66], [174.61, 220, 261.63]]]},
+    "dark": {"chord_dur": 5.0, "layers": ("pad", "bass"), "gain": 0.16,
+             "progressions": [[[110, 130.81, 164.81], [98, 123.47, 146.83], [87.31, 110, 130.81], [82.41, 98, 123.47]],
+                              [[146.83, 174.61, 220], [130.81, 164.81, 196], [110, 130.81, 164.81], [98, 123.47, 146.83]]]},
+    "inspirational": {"chord_dur": 2.5, "layers": ("pad", "arp", "bass"), "gain": 0.16,
+                      "progressions": [[[261.63, 329.63, 392], [246.94, 293.66, 369.99], [174.61, 220, 261.63], [196, 246.94, 293.66]],
+                                       [[329.63, 392, 493.88], [261.63, 329.63, 392], [220, 261.63, 329.63], [196, 246.94, 293.66]]]},
 }
 MUSIC_MOODS = tuple(_MUSIC_MOODS.keys())
 
@@ -377,10 +399,13 @@ ATMOSPHERE_KEYWORDS = {
 
 
 def pick_atmosphere(text: str, base: list[str] | None = None) -> list[str]:
+    """Word-boundary keyword matching (substring matching caused false hits
+    like 'sparked his interest' -> embers)."""
+    import re as _re
     t = (text or "").lower()
     out = list(base or [])
     for name, kws in ATMOSPHERE_KEYWORDS.items():
-        if any(k in t for k in kws) and name not in out:
+        if any(_re.search(r"\b" + _re.escape(k) + r"\b", t) for k in kws) and name not in out:
             out.append(name)
     if "grain" not in out:
         out.append("grain")
@@ -419,7 +444,9 @@ def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, cap
 def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path,
                     width: int, height: int, total_scenes: int,
                     caption_mode: str = "burned", caption_style: dict | None = None) -> Path:
-    chunks = caption_chunks(sc) if caption_mode in ("burned", "both") else []
+    chunks = (caption_chunks(sc, max_chars=20, max_dur=1.4)
+              if (caption_style or {}).get("preset") == "karaoke" else caption_chunks(sc)) \
+        if caption_mode in ("burned", "both") else []
     key = _segment_key(idx, sc, chunks, caption_style, caption_mode)
     seg = workdir / f"seg_{idx:04d}_{key}.mp4"
     ffprobe = shutil.which("ffprobe")
@@ -453,6 +480,10 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
         gutter_input = next_input
         next_input += 1
     filt = _scene_filter(sc.get("motion", "static"), frames, width, height, _sw, _sh, atmosphere)
+    # cinematic preset: letterbox bars via the dead-code branch, now wired
+    if (caption_style or {}).get("preset") == "cinematic" and "letterbox" not in atmosphere:
+        atmosphere = atmosphere + ["letterbox"]
+        filt = _scene_filter(sc.get("motion", "static"), frames, width, height, _sw, _sh, atmosphere)
     label = "v0"
     filt += f"[{label}]"
     for ci, ch in enumerate(chunks):
@@ -560,7 +591,7 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
                       "-map", "[a]", "-ar", "48000", str(narr)]
     _run(cmd)
 
-    ass = write_ass(scenes, workdir / "subs.ass", width, height)
+    ass = write_ass(scenes, workdir / "subs.ass", width, height, caption_style)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # Copy subs.ass next to the video for download/reuse
     try:
@@ -622,26 +653,35 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
             r = max(1, (hy - int(height * 0.5)) // step // 3)
             hd.ellipse([hx, hy, hx + r * 2, hy + r * 2], fill=(0, 0, 0))
     d = ImageDraw.Draw(img)
-    kw = key_words(title)
+    kw = key_words(title, max_words=6)
     from .fonts import caption_font
-    font = caption_font(max(44, width // 13))
+    # shrink-to-fit: reduce font until the key text fits 2 lines within width
+    fsize = max(44, width // 13)
+    font = caption_font(fsize)
+    def _wrap2(text, fnt):
+        ws, ls, c = text.split(), [], ""
+        for w in ws:
+            trial = f"{c} {w}".strip()
+            if d.textlength(trial, font=fnt) > width - 100 and c:
+                ls.append(c); c = w
+            else:
+                c = trial
+        if c:
+            ls.append(c)
+        return ls
+    lines = _wrap2(kw, font)
+    while len(lines) > 2 and fsize > 28:
+        fsize = int(fsize * 0.85)
+        font = caption_font(fsize)
+        lines = _wrap2(kw, font)
     # accent bar
     d.rectangle([50, height - 190, 50 + width // 9, height - 176], fill=(255, 184, 64))
-    # wrap key text to 2 lines
-    words, lines, cur = kw.split(), [], ""
-    for w in words:
-        if len(cur) + len(w) > 16 and cur:
-            lines.append(cur); cur = w
-        else:
-            cur = f"{cur} {w}".strip()
-    if cur:
-        lines.append(cur)
     y = height - 170
     for ln in lines[:2]:
         # heavy comic stroke for small-size readability
         sw = max(2, width // 320)
         d.text((50, y), ln, fill=(255, 255, 255), font=font, stroke_width=sw, stroke_fill=(0, 0, 0))
-        y += int(width // 10.5)
+        y += int(fsize * 1.25)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, "PNG")
     return out_path
@@ -650,7 +690,26 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
 def make_thumbnail_variants(title: str, stills: list[Path], out_dir: Path,
                             width: int = 1280, height: int = 720) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    picks = [s for s in stills if s and Path(s).exists()][:3] or [None]
+    # pick by visual energy (contrast/sharpness proxy) instead of first stills
+    def _score(p: Path) -> float:
+        try:
+            from PIL import Image, ImageStat
+            with Image.open(p) as im:
+                st = ImageStat.Stat(im.convert("L"))
+                return float(st.stddev[0])
+        except Exception:
+            return 0.0
+    usable = [s for s in stills if s and Path(s).exists()]
+    ranked = sorted(usable, key=_score, reverse=True)
+    # spread picks across the video (best, middle, late) for variety
+    picks: list[Path | None] = []
+    if ranked:
+        picks.append(ranked[0])
+        if len(ranked) > 2:
+            picks.append(ranked[len(ranked) // 2])
+        if len(ranked) > 1 and ranked[-1] not in picks:
+            picks.append(ranked[-1])
+    picks = picks[:3] or [None]
     outs = []
     for i, st in enumerate(picks):
         outs.append(make_thumbnail(title, out_dir / f"thumbnail_{i}.png", width, height, st))

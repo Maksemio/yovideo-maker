@@ -54,7 +54,9 @@ def probe() -> HardwareProfile:
     chip = _sysctl("machdep.cpu.brand_string") or platform.processor() or "unknown"
     cores = os.cpu_count() or 0
     mem_bytes = _sysctl("hw.memsize")
-    ram_gb = round(int(mem_bytes) / 1e9, 1) if mem_bytes and mem_bytes.isdigit() else 16.0
+    # GiB (2^30): a "16 GB" Mac has 16 GiB of RAM — dividing by 1e9 inflated it
+    # to 17.2 and misclassified every 16 GB machine as the next tier up.
+    ram_gb = round(int(mem_bytes) / 2**30, 1) if mem_bytes and mem_bytes.isdigit() else 16.0
 
     disk = shutil.disk_usage(os.path.expanduser("~"))
     free_gb = round(disk.free / 1e9, 1)
