@@ -31,6 +31,26 @@ pipeline = ProductionPipeline(store, store.data_dir)
 _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
 
+def _ensure_default_schedules() -> None:
+    """Idempotently create research/production/snapshots schedules for the
+    default channel if missing (existing installs get the full auto loop
+    without re-running the wizard)."""
+    try:
+        if not store.list_channels():
+            return
+        ch = store.ensure_default_channel()
+        existing = {s["kind"] for s in store.list_schedules(ch["id"])}
+        ap_on = store.feature("AUTOPILOT_ENABLED", "0") == "1"
+        if "research" not in existing:
+            store.upsert_schedule(ch["id"], "research", {"interval_hours": 24}, enabled=True)
+        if "production" not in existing:
+            store.upsert_schedule(ch["id"], "production", {"interval_hours": 48}, enabled=ap_on)
+        if "snapshots" not in existing:
+            store.upsert_schedule(ch["id"], "snapshots", {"interval_hours": 24}, enabled=True)
+    except Exception:
+        pass
+
+
 def _auto_install_models() -> None:
     """Background: download this Mac's tier models on first server start after
     install (user never manages installs manually; wizard is preferences-only).
@@ -38,6 +58,7 @@ def _auto_install_models() -> None:
     import sys as _sys
     if os.environ.get("STUDIO_AUTO_INSTALL_MODELS", "1") == "0" or "pytest" in _sys.modules:
         return
+    _ensure_default_schedules()
     try:
         from .downloads import missing_tier_models, start_downloads
         from .tiers import tier_for_ram
@@ -698,7 +719,11 @@ def yt_callback(code: str = ""):
             save_token(store, "youtube-refresh-token", tok["refresh_token"],
                        dev_fallback=store.feature("DEV_TOKEN_FILE", "0") == "1")
             store.log_event("youtube_connected", "YouTube connected via OAuth callback", actor="user")
-            return HTMLResponse("<h2>✅ YoVideo Maker connected to YouTube</h2><p>You can close this tab and return to the studio.</p>")
+            return HTMLResponse(
+                "<html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px 24px'>"
+                "<h2>✅ YoVideo Maker connected to YouTube</h2>"
+                "<p>You're connected — this tab closes automatically.</p>"
+                "<script>setTimeout(function(){window.close();},1500);</script></body></html>")
     except Exception as e:
         return HTMLResponse(f"<h2>Connection failed</h2><p>{e}</p><p>Close this tab and try again from Settings.</p>")
     return HTMLResponse("<h2>Connected without refresh token</h2><p>Please revoke and reconnect once more.</p>")
@@ -791,18 +816,7 @@ def wizard_complete(request: Request):
     # (previously: skip with no channel → Settings form silently dead-ended).
     ch = store.ensure_default_channel()
     # Default unattended schedules (idempotent): research, production, snapshots.
-    # Without the snapshots schedule the post-publish review loop never runs.
-    try:
-        existing = {s["kind"] for s in store.list_schedules(ch["id"])}
-        ap_on = store.feature("AUTOPILOT_ENABLED", "0") == "1"
-        if "research" not in existing:
-            store.upsert_schedule(ch["id"], "research", {"interval_hours": 24}, enabled=True)
-        if "production" not in existing:
-            store.upsert_schedule(ch["id"], "production", {"interval_hours": 48}, enabled=ap_on)
-        if "snapshots" not in existing:
-            store.upsert_schedule(ch["id"], "snapshots", {"interval_hours": 24}, enabled=True)
-    except Exception:
-        pass
+    _ensure_default_schedules()
     store.set_feature("WIZARD_DONE", "1")
     return {"done": True}
 

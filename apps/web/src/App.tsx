@@ -1253,6 +1253,19 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
     setOrStatus(await get('/api/openrouter/status').catch(() => null));
   }, []);
   useEffect(() => { get('/api/youtube/status').then(s => setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.')).catch(() => {}); loadOr(); }, [loadOr]);
+  // Live connection detection: poll status while Settings is open; toast once on connect.
+  const wasConnected = useRef(false);
+  useEffect(() => {
+    const iv = setInterval(async () => {
+      try {
+        const s = await get('/api/youtube/status');
+        setYtStatus(s.connected ? '✅ YouTube connected.' : 'Not connected — simulator/export mode active.');
+        if (s.connected && !wasConnected.current) { toast('✅ YouTube connected — uploads are live'); refresh(); }
+        wasConnected.current = !!s.connected;
+      } catch { /* keep last status */ }
+    }, 3000);
+    return () => clearInterval(iv);
+  }, [refresh]);
   const theme = localStorage.getItem('studio-design') || localStorage.getItem('studio-theme') || 'midnight';
   void theme;
   return (
@@ -1338,15 +1351,12 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
           <button className="btn primary" type="button" onClick={async () => {
             try {
               const r = await post('/api/youtube/auth-url', { client_id: (document.getElementById('ytClientId') as HTMLInputElement).value || null, client_secret: (document.getElementById('ytClientSecret') as HTMLInputElement).value || null });
-              window.open(r.auth_url, '_blank'); toast('Consent opened — approve, then paste the code below', 'info');
+              window.open(r.auth_url, '_blank');
+              toast('Google tab opened — approve there, it closes itself when done. Nothing to copy or paste.', 'info');
             } catch (e: any) { toast(e.message, 'err'); }
-          }}>1 · Get consent URL</button>
+          }}>Connect YouTube</button>
         </div>
-        <label className="fl">2 · Redirect code<input id="ytCode" placeholder="code from browser redirect" /></label>
-        <button className="btn" type="button" onClick={async () => {
-          try { const r = await post('/api/youtube/exchange', { code: (document.getElementById('ytCode') as HTMLInputElement).value }); toast(r.connected ? '✅ YouTube connected' : 'No refresh token — retry consent', r.connected ? 'ok' : 'err'); }
-          catch (e: any) { toast(e.message, 'err'); }
-        }}>3 · Finish connecting</button>
+        <p className="muted small">Create the client as a <strong>Desktop app</strong> in Google Cloud with redirect URI <code>http://127.0.0.1:8765/oauth/callback</code> — Google sends the approval code straight back to YoVideo Maker. No codes to copy, ever.</p>
         <p className="muted small">{ytStatus}</p>
         <button className="btn small danger" type="button" onClick={async () => { await post('/api/youtube/disconnect'); toast('YouTube disconnected', 'info'); }}>Disconnect YouTube</button>
       </div>

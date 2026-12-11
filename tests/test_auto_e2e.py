@@ -63,3 +63,12 @@ def test_wizard_complete_creates_default_schedules(tmp_path, monkeypatch):
     assert r.status_code == 200
     kinds = {s["kind"] for s in c.get("/api/schedules").json()}
     assert {"research", "production", "snapshots"} <= kinds
+
+
+def test_oauth_callback_route_exists():
+    from fastapi.testclient import TestClient
+    from studio.server import app
+    c = TestClient(app)
+    r = c.get("/oauth/callback")
+    assert r.status_code == 200
+    assert "Missing code" in r.text  # route exists (no 404); code exchange needs real Google flow
