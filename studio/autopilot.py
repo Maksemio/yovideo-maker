@@ -20,40 +20,94 @@ def is_due(last_run_at: float | None, interval_hours: float, now: float | None =
     return (now - last_run_at) >= interval_hours * 3600
 
 
-def _weekly_target(now: float, weekday: int = 0, hour: int = 9) -> float:
-    """Epoch of the most recent (weekday,hour) local time ≤ now. Mon=0..Sun=6 (weekday() convention)."""
+def _weekly_target(now: float, weekday: int = 0, hour: int = 9, minute: int = 0) -> float:
+    """Epoch of the most recent (weekday,hour:minute) local time ≤ now. Mon=0..Sun=6 (weekday() convention)."""
     import datetime as _dt
     lt = _dt.datetime.fromtimestamp(now)
     days_back = (lt.weekday() - weekday) % 7
-    cand = (lt - _dt.timedelta(days=days_back)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    cand = (lt - _dt.timedelta(days=days_back)).replace(hour=hour, minute=minute, second=0, microsecond=0)
     if cand.timestamp() > now:
         cand -= _dt.timedelta(days=7)
     return cand.timestamp()
 
 
-def _cycle_next(cfg: dict, last_run_at: float | None, now: float) -> float:
-    """Next run epoch for the single 'cycle' schedule:
-    {interval_days: N, hour: H} = every N days at H:00 local;
-    {mode: weekly, weekday, hour} delegates to the weekly rule."""
+def _weekdays_recent_slot(now: float, weekdays: list[int], hour: int, minute: int = 0) -> float | None:
+    """Most recent selected-weekday slot ≤ now (local), or None if no valid days."""
     import datetime as _dt
-    if (cfg or {}).get("mode") == "weekly":
-        wd, hr = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9))
-        nxt = _weekly_target(now, wd, hr)
+    days = {d for d in weekdays if isinstance(d, int) and 0 <= d <= 6}
+    if not days:
+        return None
+    lt = _dt.datetime.fromtimestamp(now)
+    for back in range(8):
+        d = lt - _dt.timedelta(days=back)
+        if d.weekday() in days:
+            cand = d.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+            if cand <= now:
+                return cand
+    return None
+
+
+def _weekdays_next_slot(now: float, weekdays: list[int], hour: int, minute: int = 0) -> float | None:
+    """First selected-weekday slot strictly after now."""
+    import datetime as _dt
+    days = {d for d in weekdays if isinstance(d, int) and 0 <= d <= 6}
+    if not days:
+        return None
+    lt = _dt.datetime.fromtimestamp(now)
+    for fwd in range(8):
+        d = lt + _dt.timedelta(days=fwd)
+        if d.weekday() in days:
+            cand = d.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+            if cand > now:
+                return cand
+    return None
+
+
+def _weekdays_due(cfg: dict, last_run_at: float | None, now: float) -> bool:
+    """Multi-weekday mode: due when a selected weekday's slot has passed
+    since the last run (never-run: due at today's slot if today is selected)."""
+    import datetime as _dt
+    days = [d for d in (cfg.get("weekdays") or [0]) if isinstance(d, int) and 0 <= d <= 6]
+    if not days:
+        return False
+    hr, mn = int(cfg.get("hour", 18)), int(cfg.get("minute", 0))
+    if last_run_at is None:
+        lt = _dt.datetime.fromtimestamp(now)
+        slot = lt.replace(hour=hr, minute=mn, second=0, microsecond=0).timestamp()
+        return lt.weekday() in set(days) and now >= slot
+    recent = _weekdays_recent_slot(now, days, hr, mn)
+    return recent is not None and last_run_at < recent
+
+
+def _cycle_next(cfg: dict, last_run_at: float | None, now: float) -> float:
+    """Next run epoch for the single 'cycle' schedule.
+    Modes: weekdays {weekdays:[0..6], hour, minute}; weekly {weekday, hour};
+    interval {interval_days: N, hour, minute} = every N days at HH:MM local."""
+    import datetime as _dt
+    cfg = cfg or {}
+    if cfg.get("mode") == "weekdays":
+        if _weekdays_due(cfg, last_run_at, now):
+            return now
+        nxt = _weekdays_next_slot(now, list(cfg.get("weekdays") or [0]), int(cfg.get("hour", 18)), int(cfg.get("minute", 0)))
+        return nxt if nxt is not None else now + 86400
+    if cfg.get("mode") == "weekly":
+        wd, hr, mn = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9)), int(cfg.get("minute", 0))
+        nxt = _weekly_target(now, wd, hr, mn)
         if last_run_at is not None and last_run_at >= nxt:
             nxt += 7 * 86400
         elif nxt <= now and last_run_at is not None:
             nxt += 7 * 86400
         return nxt
     days = max(1, int(cfg.get("interval_days", 2)))
-    hour = int(cfg.get("hour", 18))
+    hour = int(cfg.get("hour", 18)); minute = int(cfg.get("minute", 0))
     lt = _dt.datetime.fromtimestamp(now)
     if last_run_at is None:
-        cand = lt.replace(hour=hour, minute=0, second=0, microsecond=0)
+        cand = lt.replace(hour=hour, minute=minute, second=0, microsecond=0)
         return cand.timestamp() if cand.timestamp() > now else cand.timestamp() + 86400
     last_dt = _dt.datetime.fromtimestamp(last_run_at)
-    cand = (last_dt + _dt.timedelta(days=days)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    cand = (last_dt + _dt.timedelta(days=days)).replace(hour=hour, minute=minute, second=0, microsecond=0)
     cts = cand.timestamp()
-    if cts <= last_run_at:  # ran late in the day; next slot is +interval from that slot
+    if cts <= last_run_at:
         cts += days * 86400
     return cts
 
@@ -61,31 +115,33 @@ def _cycle_next(cfg: dict, last_run_at: float | None, now: float) -> float:
 def schedule_due(cfg: dict, last_run_at: float | None, now: float | None = None) -> bool:
     now = now or time.time()
     cfg = cfg or {}
+    if cfg.get("mode") == "weekdays":
+        return _weekdays_due(cfg, last_run_at, now)
     if "interval_days" in cfg or cfg.get("mode") == "cycle":
         if last_run_at is None:
             import datetime as _dt
             lt = _dt.datetime.fromtimestamp(now)
-            slot = lt.replace(hour=int(cfg.get("hour", 18)), minute=0, second=0, microsecond=0).timestamp()
+            slot = lt.replace(hour=int(cfg.get("hour", 18)), minute=int(cfg.get("minute", 0)), second=0, microsecond=0).timestamp()
             return now >= slot
         return now >= _cycle_next(cfg, last_run_at, now)
     if cfg.get("mode") == "weekly":
         if last_run_at is None:
             return True
-        return last_run_at < _weekly_target(now, int(cfg.get("weekday", 0)), int(cfg.get("hour", 9)))
+        return last_run_at < _weekly_target(now, int(cfg.get("weekday", 0)), int(cfg.get("hour", 9)), int(cfg.get("minute", 0)))
     return is_due(last_run_at, float(cfg.get("interval_hours", 48)), now)
 
 
 def next_run_at(cfg: dict, last_run_at: float | None, now: float | None = None) -> float | None:
     now = now or time.time()
     cfg = cfg or {}
-    if "interval_days" in cfg or cfg.get("mode") == "cycle":
+    if cfg.get("mode") == "weekdays" or "interval_days" in cfg or cfg.get("mode") == "cycle":
         return _cycle_next(cfg, last_run_at, now)
     if cfg.get("mode") == "weekly":
-        wd, hr = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9))
-        nxt = _weekly_target(now, wd, hr)
+        wd, hr, mn = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9)), int(cfg.get("minute", 0))
+        nxt = _weekly_target(now, wd, hr, mn)
         if nxt <= now:
             nxt += 7 * 86400
-        if last_run_at is not None and last_run_at >= _weekly_target(now, wd, hr):
+        if last_run_at is not None and last_run_at >= _weekly_target(now, wd, hr, mn):
             return nxt
         return now if last_run_at is None else nxt
     interval = float(cfg.get("interval_hours", 48)) * 3600

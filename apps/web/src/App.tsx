@@ -331,6 +331,7 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
       )}
 
       <ModelsInstalling />
+      <AutoStatusCard go={go} now={now} />
       <div className="cards">
         {[
           ['Videos ready', String(done), `${videos.length} in library`],
@@ -467,6 +468,37 @@ function ModelsInstalling() {
       {failed.map((j: any) => (
         <p key={j.id} className="small" style={{ color: 'var(--bad)' }}>⚠ {j.model_id} failed{j.error ? `: ${j.error}` : ''} — <button type="button" className="btn small ghost" onClick={async () => { await post('/api/downloads', { model_ids: [j.model_id] }); toast('Retrying download'); }}>Retry</button></p>
       ))}
+    </div>
+  );
+}
+
+function AutoStatusCard({ go, now }: any) {
+  const [st, setSt] = useState<any>(null);
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => { const s = await get('/api/autopilot/status').catch(() => null); if (!stop) setSt(s); };
+    tick();
+    const iv = setInterval(tick, 15000);
+    return () => { stop = true; clearInterval(iv); };
+  }, []);
+  if (!st) return null;
+  const cyc = (st.schedules || []).find((s: any) => s.kind === 'cycle');
+  if (!st.enabled && !cyc) return null;
+  const next = cyc?.next_run_at || st.next_production_at;
+  const inSec = next ? Math.max(0, Math.round(next - (now || Date.now()) / 1000)) : null;
+  const best = st.learning?.best_video;
+  return (
+    <div className="panel" style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
+      <Bot size={22} color="var(--accent)" />
+      <div style={{ flex: 1, minWidth: 220 }}>
+        <strong>Auto mode {st.enabled ? 'ON' : 'OFF'}</strong>
+        <div className="muted small">
+          {next ? <>Next cycle ≈ {fmtDate(next)}{inSec != null ? ` (in ${fmtDur(inSec)})` : ''}</> : 'No cycle scheduled — open Auto to set one'}
+          {cyc?.config?._last_outcome ? ` · last: ${String(cyc.config._last_outcome).slice(0, 120)}` : ''}
+          {best ? ` · 🏆 best: ${best.title} (${best.latest_views} views)` : ''}
+        </div>
+      </div>
+      <button className="btn small primary" onClick={() => { localStorage.setItem('studio-create-mode', 'auto'); go('create'); }}>Open Auto</button>
     </div>
   );
 }
@@ -1002,11 +1034,28 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
           const cyc = scheds.find((s: any) => s.kind === 'cycle');
           const legacy = scheds.filter((s: any) => s.kind !== 'cycle');
           const cfg = cyc?.config || {};
-          const freqVal = cfg.mode === 'weekly' ? 'weekly' : String(cfg.interval_days || 2);
+          const modeVal = cfg.mode === 'weekdays' ? 'weekdays' : cfg.mode === 'weekly' ? 'weekly' : String(cfg.interval_days || 2);
           const hourVal = String(cfg.hour ?? 18);
+          const minVal = String(cfg.minute ?? 0);
+          const daysSel: number[] = cfg.mode === 'weekdays' ? (cfg.weekdays || [0, 2, 4]) : cfg.mode === 'weekly' ? [cfg.weekday ?? 0] : [0, 2, 4];
+          const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+          const freqSummary = cfg.mode === 'weekdays'
+            ? `${daysSel.map((d: number) => dayNames[d]).join(' · ')} at ${hourVal.padStart(2, '0')}:${minVal.padStart(2, '0')}`
+            : cfg.mode === 'weekly' ? `Mondays at ${hourVal.padStart(2, '0')}:${minVal.padStart(2, '0')}`
+            : `${cfg.interval_days || 2} day(s) at ${hourVal.padStart(2, '0')}:${minVal.padStart(2, '0')}`;
           const saveCycle = async (patchCfg: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
             await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { ...(cyc?.config || {}), ...patchCfg }, enabled });
             load(); toast('Schedule saved');
+          };
+          const saveFull = async (config: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
+            await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config, enabled });
+            load(); toast('Schedule saved — it applies from the next cycle');
+          };
+          const applyFreq = (v: string) => {
+            const base = { hour: parseInt(hourVal), minute: parseInt(minVal) };
+            if (v === 'weekdays') return saveFull({ mode: 'weekdays', weekdays: daysSel.length ? daysSel : [0, 2, 4], ...base });
+            if (v === 'weekly') return saveFull({ mode: 'weekly', weekday: 0, ...base });
+            return saveFull({ interval_days: parseInt(v), ...base });
           };
           return (<>
             {cyc ? (
@@ -1020,22 +1069,31 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
                 </div>
                 <div className="muted small">Research → make best video → review results, automatically.</div>
                 {cyc.config?._last_outcome && <div className="muted small">last run: {String(cyc.config._last_outcome).slice(0, 200)}</div>}
+                <div className="muted small" style={{ marginTop: 6 }}>Runs: <strong style={{ color: 'var(--text)' }}>{freqSummary}</strong></div>
                 <div style={{ display: 'flex', gap: 10, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                   <label className="fl check"><input type="checkbox" checked={!!cyc.enabled} onChange={e => saveCycle({}, e.target.checked)} /> on</label>
-                  <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>Run
-                    <select value={freqVal} onChange={e => {
-                      const v = e.target.value;
-                      if (v === 'weekly') saveCycle({ mode: 'weekly', weekday: 0, hour: parseInt(hourVal) });
-                      else saveCycle({ interval_days: parseInt(v), hour: parseInt(hourVal) });
-                    }} style={{ width: 180 }}>
-                      <option value="1">Every day</option>
-                      <option value="2">Every 2 days</option>
-                      <option value="3">Every 3 days</option>
-                      <option value="weekly">Weekly — Mondays</option>
-                    </select></label>
-                  <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>at
-                    <select value={hourVal} onChange={e => saveCycle({ hour: parseInt(e.target.value) })} style={{ width: 90 }}>
-                      {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>)}
+                  <span className="muted small">Run:</span>
+                  {[['1', 'Every day'], ['2', 'Every 2 days'], ['3', 'Every 3 days'], ['weekdays', 'Weekdays'], ['weekly', 'Weekly Mon']].map(([v, l]) => (
+                    <button key={v} type="button" className={`btn small ${modeVal === v ? 'primary' : ''}`} onClick={() => applyFreq(v)}>{l}</button>
+                  ))}
+                  {modeVal === 'weekdays' && (
+                    <span style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+                      <span className="muted small">on:</span>
+                      {dayNames.map((d, i) => (
+                        <button key={d} type="button" className={`btn small ${daysSel.includes(i) ? 'primary' : ''}`}
+                          onClick={() => {
+                            const next = daysSel.includes(i) ? daysSel.filter(x => x !== i) : [...daysSel, i].sort((a, b) => a - b);
+                            if (next.length) saveFull({ mode: 'weekdays', weekdays: next, hour: parseInt(hourVal), minute: parseInt(minVal) });
+                          }}>{d}</button>
+                      ))}
+                    </span>
+                  )}
+                  <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>at
+                    <select value={hourVal} onChange={e => saveCycle({ hour: parseInt(e.target.value) })} style={{ width: 80 }} aria-label="Hour">
+                      {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{String(h).padStart(2, '0')}</option>)}
+                    </select>:
+                    <select value={minVal} onChange={e => saveCycle({ minute: parseInt(e.target.value) })} style={{ width: 80 }} aria-label="Minutes">
+                      {[0, 15, 30, 45].map(m => <option key={m} value={m}>{String(m).padStart(2, '0')}</option>)}
                     </select></label>
                   <button className="btn small primary" onClick={() => runNow(cyc)}><Play size={14} /> Do it now</button>
                   <button className="btn small danger" onClick={async () => {

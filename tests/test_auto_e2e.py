@@ -137,3 +137,20 @@ def test_cycle_schedule_due_and_delete():
     r = c.delete(f"/api/schedules/{s['id']}")
     assert r.status_code == 200
     assert store.get_schedule(s["id"]) is None
+
+
+def test_weekdays_schedule_due_and_next():
+    import datetime as dt
+    from studio.autopilot import schedule_due, next_run_at
+    cfg = {"mode": "weekdays", "weekdays": [0, 2, 4], "hour": 18, "minute": 30}  # Mon/Wed/Fri 18:30
+    wed_noon = dt.datetime(2026, 12, 16, 12, 0).timestamp()   # Wednesday
+    wed_late = dt.datetime(2026, 12, 16, 19, 0).timestamp()
+    mon_ran = dt.datetime(2026, 12, 14, 18, 35).timestamp()
+    assert schedule_due(cfg, None, wed_noon) is False        # today's slot not yet
+    assert schedule_due(cfg, None, wed_late) is True         # today's slot passed
+    assert schedule_due(cfg, mon_ran, wed_late) is True      # Wed slot since Mon run
+    assert schedule_due(cfg, wed_late, dt.datetime(2026, 12, 17, 12, 0).timestamp()) is False  # Thu: not selected
+    nxt = next_run_at(cfg, mon_ran, wed_noon)
+    assert abs(nxt - dt.datetime(2026, 12, 16, 18, 30).timestamp()) < 2
+    nxt2 = next_run_at(cfg, wed_late, wed_late)
+    assert abs(nxt2 - dt.datetime(2026, 12, 18, 18, 30).timestamp()) < 2  # Friday
