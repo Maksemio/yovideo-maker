@@ -142,7 +142,10 @@ def get_job(job_id: str, store=None) -> dict | None:
     with _lock:
         j = _jobs.get(job_id)
         if j:
-            return dict(j)
+            j = dict(j)
+            if j["status"] == "downloading":
+                j["downloaded_gb"] = round(_cache_dir_size(j["repo"]), 2)
+            return j
     if store is not None:
         try:
             for row in store.list_download_jobs_db(limit=200):
