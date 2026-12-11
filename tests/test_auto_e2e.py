@@ -115,3 +115,25 @@ def test_tick_force_runs_nondue_cycles(tmp_path):
     assert any(k.startswith("research") for k in out2), out2    # forced: runs now
     scheds = {x["kind"]: x for x in store.list_schedules(ch["id"])}
     assert "studied" in scheds["research"]["config"].get("_last_outcome", "")
+
+
+def test_cycle_schedule_due_and_delete():
+    import datetime as dt
+    from studio.autopilot import schedule_due, next_run_at
+    from fastapi.testclient import TestClient
+    from studio.server import app, store
+    cfg = {"interval_days": 2, "hour": 18}
+    now = dt.datetime(2026, 12, 16, 12, 0).timestamp()   # Wed noon
+    assert schedule_due(cfg, None, now) is False           # first run today 18:00
+    assert schedule_due(cfg, dt.datetime(2026, 12, 14, 18, 5).timestamp(), now) is False  # next Dec 16 18:00
+    assert schedule_due(cfg, dt.datetime(2026, 12, 14, 18, 5).timestamp(),
+                        dt.datetime(2026, 12, 16, 18, 30).timestamp()) is True
+    nxt = next_run_at(cfg, dt.datetime(2026, 12, 14, 18, 5).timestamp(), now)
+    assert abs(nxt - dt.datetime(2026, 12, 16, 18, 0).timestamp()) < 2
+    # delete endpoint
+    c = TestClient(app)
+    ch = store.ensure_default_channel()
+    s = store.upsert_schedule(ch["id"], "cycle", {"interval_days": 2, "hour": 18}, enabled=False)
+    r = c.delete(f"/api/schedules/{s['id']}")
+    assert r.status_code == 200
+    assert store.get_schedule(s["id"]) is None

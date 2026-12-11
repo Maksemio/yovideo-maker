@@ -47,6 +47,10 @@ def _ensure_default_schedules() -> None:
             store.upsert_schedule(ch["id"], "production", {"interval_hours": 48}, enabled=ap_on)
         if "snapshots" not in existing:
             store.upsert_schedule(ch["id"], "snapshots", {"interval_hours": 24}, enabled=True)
+        # One-schedule simplicity: the unified cycle (every 2 days at 18:00 by
+        # default) — when enabled it supersedes the legacy per-kind schedules.
+        if "cycle" not in existing:
+            store.upsert_schedule(ch["id"], "cycle", {"interval_days": 2, "hour": 18}, enabled=ap_on)
     except Exception:
         pass
 
@@ -538,6 +542,18 @@ def schedules(channel_id: str | None = None):
         label, desc = CYCLE_INFO.get(s["kind"], (s["kind"], ""))
         out.append({**s, "next_run_at": nxt, "label": label, "description": desc})
     return out
+
+
+@app.delete("/api/schedules/{sid}")
+def delete_schedule(sid: str, request: Request):
+    _check_token(request)
+    sched = store.get_schedule(sid)
+    if not sched:
+        raise HTTPException(404, "schedule not found")
+    store.conn.execute("DELETE FROM schedules WHERE id=?", (sid,))
+    store.conn.commit()
+    store.log_event("schedule_deleted", f"Deleted {sched['kind']} schedule", channel_id=sched["channel_id"], actor="user")
+    return {"deleted": sid, "kind": sched["kind"]}
 
 
 @app.post("/api/schedules/{sid}/run-now")

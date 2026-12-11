@@ -31,18 +31,55 @@ def _weekly_target(now: float, weekday: int = 0, hour: int = 9) -> float:
     return cand.timestamp()
 
 
+def _cycle_next(cfg: dict, last_run_at: float | None, now: float) -> float:
+    """Next run epoch for the single 'cycle' schedule:
+    {interval_days: N, hour: H} = every N days at H:00 local;
+    {mode: weekly, weekday, hour} delegates to the weekly rule."""
+    import datetime as _dt
+    if (cfg or {}).get("mode") == "weekly":
+        wd, hr = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9))
+        nxt = _weekly_target(now, wd, hr)
+        if last_run_at is not None and last_run_at >= nxt:
+            nxt += 7 * 86400
+        elif nxt <= now and last_run_at is not None:
+            nxt += 7 * 86400
+        return nxt
+    days = max(1, int(cfg.get("interval_days", 2)))
+    hour = int(cfg.get("hour", 18))
+    lt = _dt.datetime.fromtimestamp(now)
+    if last_run_at is None:
+        cand = lt.replace(hour=hour, minute=0, second=0, microsecond=0)
+        return cand.timestamp() if cand.timestamp() > now else cand.timestamp() + 86400
+    last_dt = _dt.datetime.fromtimestamp(last_run_at)
+    cand = (last_dt + _dt.timedelta(days=days)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    cts = cand.timestamp()
+    if cts <= last_run_at:  # ran late in the day; next slot is +interval from that slot
+        cts += days * 86400
+    return cts
+
+
 def schedule_due(cfg: dict, last_run_at: float | None, now: float | None = None) -> bool:
     now = now or time.time()
-    if (cfg or {}).get("mode") == "weekly":
+    cfg = cfg or {}
+    if "interval_days" in cfg or cfg.get("mode") == "cycle":
+        if last_run_at is None:
+            import datetime as _dt
+            lt = _dt.datetime.fromtimestamp(now)
+            slot = lt.replace(hour=int(cfg.get("hour", 18)), minute=0, second=0, microsecond=0).timestamp()
+            return now >= slot
+        return now >= _cycle_next(cfg, last_run_at, now)
+    if cfg.get("mode") == "weekly":
         if last_run_at is None:
             return True
         return last_run_at < _weekly_target(now, int(cfg.get("weekday", 0)), int(cfg.get("hour", 9)))
-    return is_due(last_run_at, float((cfg or {}).get("interval_hours", 48)), now)
+    return is_due(last_run_at, float(cfg.get("interval_hours", 48)), now)
 
 
 def next_run_at(cfg: dict, last_run_at: float | None, now: float | None = None) -> float | None:
     now = now or time.time()
     cfg = cfg or {}
+    if "interval_days" in cfg or cfg.get("mode") == "cycle":
+        return _cycle_next(cfg, last_run_at, now)
     if cfg.get("mode") == "weekly":
         wd, hr = int(cfg.get("weekday", 0)), int(cfg.get("hour", 9))
         nxt = _weekly_target(now, wd, hr)
@@ -58,6 +95,7 @@ def next_run_at(cfg: dict, last_run_at: float | None, now: float | None = None) 
 
 
 CYCLE_INFO = {
+    "cycle": ("Full auto cycle", "Research → make the best video → review results. One schedule runs everything."),
     "research": ("Research", "Studies competitors and finds your next video ideas automatically."),
     "production": ("Production", "Makes the best queued video, quality-checks it, then uploads or exports it."),
     "snapshots": ("Review", "Checks how published videos perform (24 h / 7 d / 14 d / 30 d) and learns from results."),
@@ -187,6 +225,8 @@ class Autopilot:
     # -------------------------------------------------------------- tick --
     def run_one(self, sched: dict, channel_id: str, pipeline_run=None) -> dict:
         kind = sched["kind"]
+        if kind == "cycle":
+            return self.run_full_cycle(channel_id, pipeline_run)
         if kind == "research":
             return self.research_cycle(channel_id)
         if kind == "snapshots":
@@ -195,6 +235,23 @@ class Autopilot:
             return self.production_cycle(channel_id, pipeline_run)
         return {"skipped": f"no runner for {kind}"}
 
+    def run_full_cycle(self, channel_id: str, pipeline_run=None) -> dict:
+        """The one-schedule flow: research → production → review, in order."""
+        out: dict = {}
+        try:
+            out["research"] = self.research_cycle(channel_id)
+        except Exception as e:
+            out["research"] = {"error": str(e)}
+        try:
+            out["production"] = self.production_cycle(channel_id, pipeline_run) if pipeline_run else {"skipped": "no pipeline"}
+        except Exception as e:
+            out["production"] = {"error": str(e)}
+        try:
+            out["snapshots"] = self.snapshot_cycle(channel_id)
+        except Exception as e:
+            out["snapshots"] = {"error": str(e)}
+        return {"cycle": "full", **out}
+
     def status(self, channel_id: str) -> dict:
         now = time.time()
         schedules = []
@@ -202,8 +259,9 @@ class Autopilot:
         for s in self.store.list_schedules(channel_id):
             cfg = s.get("config") or {}
             nxt = next_run_at(cfg, s.get("last_run_at"), now) if s.get("enabled") else None
-            if s["kind"] == "production" and nxt:
-                next_prod = nxt
+            if s["kind"] in ("production", "cycle") and nxt:
+                if next_prod is None or nxt < next_prod:
+                    next_prod = nxt
             schedules.append({**s, "label": CYCLE_INFO.get(s["kind"], (s["kind"], ""))[0],
                               "description": CYCLE_INFO.get(s["kind"], ("", ""))[1],
                               "next_run_at": nxt})
@@ -252,11 +310,15 @@ class Autopilot:
             # explicit user command overrides the enabled flag for this run only
             out["_note"] = "autopilot is OFF — running once because you pressed Do all steps now"
         now = time.time()
-        order = {"research": 0, "production": 1, "snapshots": 2}
+        order = {"cycle": 0, "research": 1, "production": 2, "snapshots": 3}
         for ch in self.store.list_channels():
             scheds = sorted(self.store.list_schedules(ch["id"]), key=lambda s: order.get(s["kind"], 9))
+            # One-schedule simplicity: a 'cycle' schedule supersedes legacy per-kind ones
+            has_cycle = any(s["kind"] == "cycle" and s.get("enabled") for s in scheds)
             for sched in scheds:
                 if not sched.get("enabled"):
+                    continue
+                if has_cycle and sched["kind"] != "cycle":
                     continue
                 kind = sched["kind"]
                 cfg = sched.get("config") or {}
@@ -287,6 +349,20 @@ class Autopilot:
     def _friendly_outcome(kind: str, result: dict) -> str:
         if not isinstance(result, dict):
             return str(result)[:200]
+        if kind == "cycle":
+            parts = []
+            r = result.get("research") or {}
+            p = result.get("production") or {}
+            s = result.get("snapshots") or {}
+            if r.get("ideas_created") is not None:
+                parts.append(f"studied {r.get('competitors', 0)} competitor(s), {r.get('ideas_created', 0)} new idea(s)")
+            if p.get("skipped"):
+                parts.append("no video to make yet (no idea scored high enough)")
+            elif p.get("result_status") == "done":
+                parts.append("video made ✓")
+            if s.get("created") is not None:
+                parts.append(f"reviewed results ({s.get('created', 0)} checkpoints)")
+            return "; ".join(parts)[:300] or str(result)[:200]
         if kind == "research":
             return (f"studied {result.get('competitors', 0)} competitor(s), "
                     f"created {result.get('ideas_created', 0)} new idea(s)")

@@ -566,9 +566,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
     await post('/api/features', { key: 'AUTO_UPLOAD', value: form.autoupload ? '1' : '0' });
     await post('/api/features', { key: 'VISIBILITY', value: String(form.visibility || 'private') });
     await post('/api/settings', { strict_free_mode: !!form.strict });
-    await post('/api/schedules', { channel_id: chId, kind: 'research', config: { interval_hours: 24 }, enabled: true });
-    await post('/api/schedules', { channel_id: chId, kind: 'production', config: { interval_hours: 48 }, enabled: !!form.autopilot });
-    await post('/api/schedules', { channel_id: chId, kind: 'snapshots', config: { interval_hours: 24 }, enabled: true });
+    await post('/api/schedules', { channel_id: chId, kind: 'cycle', config: { interval_days: 2, hour: 18 }, enabled: !!form.autopilot });
     if (finish) {
       await post('/api/wizard/complete');
       // kick off this Mac's tier models in the background — progress shows on Dashboard
@@ -998,33 +996,80 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
       )}
 
       <div className="panel">
-        <h2>The three automatic steps</h2>
-        {scheds.length === 0 && <p className="muted small">No cycles yet — they appear automatically after setup. Or use “Do all steps now” above.</p>}
-        {scheds.map((s: any) => (
-          <div className="job" key={s.id}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              <strong>{s.label || s.kind}</strong>
-              <span className="muted small">
-                {s.enabled ? (s.next_run_at ? `next ≈ ${fmtDate(s.next_run_at)}` : 'due now') : 'off'}
-                {s.last_run_at ? ` · last ${fmtDate(s.last_run_at)}` : ' · never run'}
-              </span>
-            </div>
-            <div className="muted small">{s.description}</div>
-            {s.config?._last_outcome && <div className="muted small">last result: {String(s.config._last_outcome).slice(0, 180)}</div>}
-            <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <label className="fl check"><input type="checkbox" checked={!!s.enabled}
-                onChange={async e => { await post('/api/schedules', { channel_id: channelId || null, kind: s.kind, config: s.config, enabled: e.target.checked }); load(); }} /> on</label>
-              <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>Run
-                <select value={freqOf(s.config)} onChange={e => setFreq(s, e.target.value)} style={{ width: 190 }}>
-                  <option value="daily">Every day</option>
-                  <option value="every2">Every 2 days</option>
-                  <option value="weekly">Weekly — Mondays 09:00</option>
-                  <option value="custom">Custom hours…</option>
-                </select></label>
-              <button className="btn small primary" onClick={() => runNow(s)}><Play size={14} /> Do it now</button>
-            </div>
-          </div>
-        ))}
+        <h2>Your schedule — one cycle does everything</h2>
+        <p className="muted small">One rhythm runs the whole flow: <strong>research</strong> (study competitors + your channel) → <strong>make</strong> the best video → <strong>review</strong> results and learn. Pick how often and at what time — that's the only schedule you manage.</p>
+        {(() => {
+          const cyc = scheds.find((s: any) => s.kind === 'cycle');
+          const legacy = scheds.filter((s: any) => s.kind !== 'cycle');
+          const cfg = cyc?.config || {};
+          const freqVal = cfg.mode === 'weekly' ? 'weekly' : String(cfg.interval_days || 2);
+          const hourVal = String(cfg.hour ?? 18);
+          const saveCycle = async (patchCfg: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
+            await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { ...(cyc?.config || {}), ...patchCfg }, enabled });
+            load(); toast('Schedule saved');
+          };
+          return (<>
+            {cyc ? (
+              <div className="job">
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                  <strong>🔁 Full auto cycle</strong>
+                  <span className="muted small">
+                    {cyc.enabled && cyc.next_run_at ? `next run ≈ ${fmtDate(cyc.next_run_at)}` : 'off'}
+                    {cyc.last_run_at ? ` · last ${fmtDate(cyc.last_run_at)}` : ' · never run yet'}
+                  </span>
+                </div>
+                <div className="muted small">Research → make best video → review results, automatically.</div>
+                {cyc.config?._last_outcome && <div className="muted small">last run: {String(cyc.config._last_outcome).slice(0, 200)}</div>}
+                <div style={{ display: 'flex', gap: 10, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <label className="fl check"><input type="checkbox" checked={!!cyc.enabled} onChange={e => saveCycle({}, e.target.checked)} /> on</label>
+                  <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>Run
+                    <select value={freqVal} onChange={e => {
+                      const v = e.target.value;
+                      if (v === 'weekly') saveCycle({ mode: 'weekly', weekday: 0, hour: parseInt(hourVal) });
+                      else saveCycle({ interval_days: parseInt(v), hour: parseInt(hourVal) });
+                    }} style={{ width: 180 }}>
+                      <option value="1">Every day</option>
+                      <option value="2">Every 2 days</option>
+                      <option value="3">Every 3 days</option>
+                      <option value="weekly">Weekly — Mondays</option>
+                    </select></label>
+                  <label className="fl" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>at
+                    <select value={hourVal} onChange={e => saveCycle({ hour: parseInt(e.target.value) })} style={{ width: 90 }}>
+                      {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>)}
+                    </select></label>
+                  <button className="btn small primary" onClick={() => runNow(cyc)}><Play size={14} /> Do it now</button>
+                  <button className="btn small danger" onClick={async () => {
+                    if (confirm('Delete this schedule? Auto mode will then only run when you press Do it now.')) {
+                      await api(`/api/schedules/${cyc.id}`, { method: 'DELETE' }); toast('Schedule deleted', 'info'); load();
+                    }
+                  }}>Delete schedule</button>
+                </div>
+              </div>
+            ) : (
+              <div className="job">
+                <p className="muted small">No cycle schedule yet.</p>
+                <button className="btn primary" onClick={async () => {
+                  await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { interval_days: 2, hour: 18 }, enabled: features.AUTOPILOT_ENABLED === '1' });
+                  toast('Cycle schedule created: every 2 days at 18:00'); load();
+                }}>＋ Create schedule (every 2 days at 18:00)</button>
+              </div>
+            )}
+            {legacy.length > 0 && (
+              <details style={{ marginTop: 12 }}>
+                <summary className="muted small" style={{ cursor: 'pointer' }}>Advanced: old per-step schedules ({legacy.length}) — they pause while the full cycle above is on. Delete them here if you don't want them.</summary>
+                {legacy.map((s: any) => (
+                  <div className="job" key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <span><strong>{s.label || s.kind}</strong> <span className="muted small">{s.enabled ? 'on' : 'off'} · every {s.config?.interval_hours ?? '?'}h{s.last_run_at ? ` · last ${fmtDate(s.last_run_at)}` : ''}</span></span>
+                    <span style={{ display: 'flex', gap: 6 }}>
+                      <button className="btn small" onClick={() => runNow(s)}>Run now</button>
+                      <button className="btn small danger" onClick={async () => { if (confirm(`Delete ${s.kind} schedule?`)) { await api(`/api/schedules/${s.id}`, { method: 'DELETE' }); load(); } }}>Delete</button>
+                    </span>
+                  </div>
+                ))}
+              </details>
+            )}
+          </>);
+        })()}
       </div>
 
       <div className="panel">
