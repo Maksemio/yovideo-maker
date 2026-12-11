@@ -10,7 +10,7 @@ Stored in the `model_benchmarks` table; provider auto-selection reads them
 | Kokoro-82M | ✅ selected (TTS) | first call 16.2 s incl. pipeline/spaCy load; warm-process 7.3 s for 3.85 s audio (single sentence incl. in-process load) · RSS 1.6 GB. Per-scene generation in a long-lived process is faster (pipeline cached) |
 | mlx-whisper | ✅ selected (STT verify) | 135 s first run incl. model download; transcript overlap 1.0 on the probe sentence · production passes transcribe the joined narration once with word timestamps |
 | dreamlike-photoreal-2.0 (SD1.5) | ✅ selected (image, interim) | 53.0 s/image @1024×576 incl. load (25 steps ≈ 46 s, 1.8 s/step MPS) · MPS allocated 2.15 GB |
-| FLUX.2-klein-4B | ⚠️ not yet benchmarked | Repo is 23.7 GB (transformer 7.75 GB + Qwen3 text encoder 8.05 GB + vae + single-file duplicate); pipeline files ≈16 GB. Two download attempts (30 + 60 min) were download-bound on this connection and never reached generation. MPS speed/memory still unmeasured — resume with `studio benchmark --kind image` (HF cache has partial files) or `STUDIO_IMAGE_MODEL=black-forest-labs/FLUX.2-klein-4B studio benchmark --kind image` |
+| FLUX.2-klein-4B | ✅ selected (Professional/Studio) | 72.2 s/image @1024×576 incl. pipe load (4-step distilled, warm subsequent images faster) · MPS allocated 16.08 GB · RSS 12.0 GB. Repo 23.7 GB, pipeline files ≈16 GB — download via wizard/installer, resumable. Sample: `data/benchmarks/image_smoke.png` |
 
 ## Bugs this spike caught (already fixed + tested)
 
