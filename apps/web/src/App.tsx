@@ -379,47 +379,79 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
   );
 }
 
+function dedupeJobs(jobs: any[]): any[] {
+  const byModel = new Map<string, any>();
+  for (const j of jobs) {
+    const norm = { ...j, downloaded_gb: Math.min(j.downloaded_gb || 0, j.size_gb || j.downloaded_gb || 0) };
+    const prev = byModel.get(j.model_id);
+    const tNew = j.created_at ?? j.started_at ?? 0;
+    const tPrev = prev ? (prev.created_at ?? prev.started_at ?? 0) : -1;
+    if (!prev || tNew >= tPrev) byModel.set(j.model_id, norm);
+  }
+  return [...byModel.values()];
+}
+
 function ModelsInstalling() {
   const [jobs, setJobs] = useState<any[]>([]);
+  const [planTotal, setPlanTotal] = useState<number>(0);
+  const [planCount, setPlanCount] = useState<number>(0);
   const samples = useRef<{ t: number; gb: number }[]>([]);
   const [etaSec, setEtaSec] = useState<number | null>(null);
+
+  // Dedupe by model (latest job wins) + cap progress at each model's expected
+  // size: the FLUX cache holds a duplicate single-file copy, so raw cache GB
+  // (23.7) can exceed the pipeline size (16.0) — display must cap at size.
+  const deduped = dedupeJobs(jobs);
+  const active = deduped.filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
+  const failed = deduped.filter((j: any) => j.status === 'failed');
+  const doneModels = deduped.filter((j: any) => j.status === 'done');
+  const installedGb = deduped.reduce((a: number, j: any) => a + (j.status === 'done' ? (j.size_gb || 0) : Math.min(j.downloaded_gb || 0, j.size_gb || 0)), 0);
+
   useEffect(() => {
     let stop = false;
     const tick = async () => {
       const js = await get('/api/downloads').catch(() => []);
       if (stop) return;
       setJobs(js || []);
-      const active = (js || []).filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
-      const totalGb = active.reduce((a: number, j: any) => a + (j.downloaded_gb || 0), 0);
+      // overall tier progress: how much total vs installed
+      let localTotal = planTotal;
+      try {
+        const t = await get('/api/tiers');
+        const det = t.plans.find((p: any) => p.tier === t.detected_tier);
+        if (det && !stop) { localTotal = det.total_gb; setPlanTotal(det.total_gb); setPlanCount(det.models.length); }
+      } catch { /* keep last */ }
       const now = Date.now() / 1000;
-      samples.current.push({ t: now, gb: totalGb });
+      const dd = dedupeJobs(js || []);
+      const instGb = dd.reduce((a: number, j: any) => a + (j.status === 'done' ? (j.size_gb || 0) : Math.min(j.downloaded_gb || 0, j.size_gb || 0)), 0);
+      const act = dd.filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
+      samples.current.push({ t: now, gb: instGb });
       if (samples.current.length > 12) samples.current.shift();
       const first = samples.current[0];
       const dt = now - first.t;
-      if (active.length && dt > 8 && totalGb > first.gb) {
-        const rate = (totalGb - first.gb) / dt; // GB/s
-        const remaining = active.reduce((a: number, j: any) => a + Math.max(0, (j.size_gb || 0) - (j.downloaded_gb || 0)), 0);
+      if (act.length && dt > 8 && instGb > first.gb) {
+        const rate = (instGb - first.gb) / dt; // GB/s (capped)
+        const remaining = Math.max(0, (localTotal || instGb) - instGb);
         setEtaSec(Math.round(remaining / rate));
-      } else if (!active.length) {
+      } else if (!act.length) {
         setEtaSec(null);
       }
     };
     tick();
     const iv = setInterval(tick, 4000);
     return () => { stop = true; clearInterval(iv); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const active = jobs.filter((j: any) => ['downloading', 'benchmarking', 'queued'].includes(j.status));
-  const failed = jobs.filter((j: any) => j.status === 'failed');
-  const doneCount = jobs.filter((j: any) => j.status === 'done').length;
+
+  // Gone when finished: no active installs and no current failures -> render nothing.
   if (active.length === 0 && failed.length === 0) return null;
-  const doneGb = active.reduce((a: number, j: any) => a + (j.downloaded_gb || 0), 0);
-  const totalGb = active.reduce((a: number, j: any) => a + (j.size_gb || 0), 0);
+  const shownTotal = planTotal || active.reduce((a: number, j: any) => a + (j.size_gb || 0), 0);
   return (
     <div className="panel" style={{ borderColor: 'var(--accent)' }}>
-      <h2><Download size={16} style={{ verticalAlign: -2 }} /> Installing AI models for your Mac{totalGb ? ` (${doneGb.toFixed(1)}/${totalGb.toFixed(1)} GB)` : ''}
-        {etaSec != null ? <span className="muted small"> · ≈{fmtDur(etaSec)} left</span> : ''}
-        {doneCount ? <span className="muted small"> · {doneCount} ready</span> : ''}</h2>
-      <p className="muted small">Runs automatically in the background — you can set things up meanwhile. Video creation unlocks when the core models are ready.</p>
+      <h2><Download size={16} style={{ verticalAlign: -2 }} /> Installing AI models for your Mac
+        {` (${installedGb.toFixed(1)} of ${shownTotal.toFixed(1)} GB installed${doneModels.length && planCount ? ` · ${doneModels.length}/${planCount} ready` : ''})`}
+        {etaSec != null ? <span className="muted small"> · ≈{fmtDur(etaSec)} left</span> : ''}</h2>
+      <Progress value={shownTotal ? (installedGb / shownTotal) * 100 : 0} />
+      <p className="muted small">Runs automatically in the background — you can set things up meanwhile. Video creation unlocks when the core models are ready. This card disappears when installing finishes.</p>
       {active.map((j: any) => (
         <div key={j.id} style={{ marginTop: 8 }}>
           <div className="muted small" style={{ display: 'flex', justifyContent: 'space-between' }}>
