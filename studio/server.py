@@ -907,8 +907,11 @@ def estimate_ep(body: EstimateIn):
 
 
 @app.get("/api/events/stream")
-def events_stream():
-    """SSE: enriched job snapshots (stage, progress, elapsed, ETA) every 2s."""
+async def events_stream():
+    """SSE: enriched job snapshots every 2s. ASYNC generator — a sync one
+    would pin a threadpool thread per connected tab forever (observed:
+    headless screenshot browsers starved the API threadpool)."""
+    import asyncio
     import json as _json
     from fastapi.responses import StreamingResponse
 
@@ -959,14 +962,14 @@ def events_stream():
                 "eta_range": [eta_lo, eta_hi] if eta is not None else None,
                 "updated_at": job.get("updated_at"), "topic": (job.get("payload") or {}).get("topic")}
 
-    def gen():
+    async def gen():
         last = None
         while True:
             snap = _json.dumps({"jobs": [_eta(j) for j in store.list_jobs(limit=10)]})
             if snap != last:
                 yield f"data: {snap}\n\n"
                 last = snap
-            _time.sleep(2)
+            await asyncio.sleep(2)
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 

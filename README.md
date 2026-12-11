@@ -23,6 +23,28 @@ It runs **100% locally by default**. Optional connections (your YouTube channel,
 - **Beautiful & simple** — four surfaces (Dashboard · Create · Library · Settings), five complete design skins (Midnight default, Minimalist, Modern, Tech, Hacker), live stage progress with realistic time estimates, macOS notifications + activity feed.
 - **Every Mac from M1 to M6-class** — auto-detected tier (16 / 24 / 32 / 48+ GB) installs the right models for your machine after one confirmation. Resumable downloads, benchmarked on *your* hardware before use.
 
+## Screenshots
+
+Four surfaces, five completely different design skins. Pick yours in Settings → Design (Midnight is the default).
+
+| Dashboard | Create (Manual/Auto) |
+|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Create](docs/screenshots/create.png) |
+| **Library** | **Settings** |
+| ![Library](docs/screenshots/library.png) | ![Settings](docs/screenshots/settings.png) |
+
+**Same Dashboard, five skins:**
+
+| Midnight (default) | Minimalist | Modern |
+|---|---|---|
+| ![Midnight](docs/screenshots/dashboard.png) | ![Minimalist](docs/screenshots/dashboard-minimalist.png) | ![Modern](docs/screenshots/dashboard-modern.png) |
+
+| Tech | Hacker |
+|---|---|
+| ![Tech](docs/screenshots/dashboard-tech.png) | ![Hacker](docs/screenshots/dashboard-hacker.png) |
+
+> Skin deep-link trick: append `?design=hacker|tech|modern|minimalist|midnight` to any URL to preview a skin instantly.
+
 ## Quick start (5 minutes to your first video)
 
 **Requirements:** macOS on Apple Silicon · ~15–35 GB free disk (by tier) · internet for first install only.

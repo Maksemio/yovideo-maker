@@ -11,12 +11,24 @@ if curl -s --max-time 2 "$URL/api/health" >/dev/null 2>&1; then
   exit 0
 fi
 
-# port bound but not responding (e.g. suspended with Ctrl-Z): tell the user how to clear it
+# port bound but not responding (e.g. suspended with Ctrl-Z): offer to clear it
 if (command -v lsof >/dev/null 2>&1 && lsof -iTCP:8765 -sTCP:LISTEN >/dev/null 2>&1) || (command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 8765 >/dev/null 2>&1); then
   echo "Port 8765 is busy but the app isn't responding (often a suspended Ctrl-Z server)."
-  echo "Fix: run ./stop.sh first, then ./start.sh again."
   if command -v lsof >/dev/null 2>&1; then lsof -iTCP:8765 -sTCP:LISTEN || true; fi
-  exit 1
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf "Clear it and start fresh? [y/N] "
+    read -r ans || ans=""
+    case "$ans" in
+      y|Y|yes|YES)
+        echo "Clearing…"
+        ./stop.sh || true
+        ;;
+      *) echo "Run ./stop.sh first, then ./start.sh again."; exit 1 ;;
+    esac
+  else
+    echo "Fix: run ./stop.sh first, then ./start.sh again."
+    exit 1
+  fi
 fi
 
 if [ ! -x .venv/bin/studio ]; then

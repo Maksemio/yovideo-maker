@@ -15,7 +15,7 @@ Manual checks:
 - [ ] No secrets anywhere: `grep -rn "sk-or-\|GOOGLE_CLIENT_SECRET=\|api_key" --include="*.py" --include="*.md" .` (docs examples only)
 - [ ] `LICENSE` (MIT) present; `studio/assets/fonts/OFL.txt` attribution present
 - [ ] `docs/MODEL_REGISTRY.md` licences reviewed for every bundled/downloadable model
-- [ ] README screenshot(s) — capture Dashboard/Create/Library from the running app and drop into `docs/screenshots/`
+- [x] README screenshots — `docs/screenshots/` (4 surfaces × Midnight + Dashboard in all 5 skins)
 - [ ] CHANGELOG "Unreleased" renamed to the release version/date
 
 ## 2. Create the public repo (one-time, ~2 minutes)

@@ -145,9 +145,10 @@ export default function App() {
   useEffect(() => {
     let es: EventSource | null = null;
     const fetchJobs = () => get('/api/jobs').then(setJobs).catch(() => {});
+    const noSse = new URLSearchParams(location.search).get('nosse') === '1';
     try {
-      es = new EventSource('/api/events/stream');
-      es.onmessage = ev => {
+      if (!noSse) es = new EventSource('/api/events/stream');
+      if (es) es.onmessage = ev => {
         try {
           const data = JSON.parse(ev.data);
           const map: Record<string, AnyObj> = {};
@@ -163,10 +164,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    // Design skin: default Midnight; migrate legacy theme names.
+    // Design skin: ?design=<skin> URL param wins (shareable skin links + screenshots),
+    // else stored choice, else Midnight default; migrate legacy theme names.
     const legacy: Record<string, string> = { 'deep-dark': 'midnight', 'clean-light': 'minimalist', graphite: 'tech', sage: 'minimalist', mono: 'hacker' };
-    let t = localStorage.getItem('studio-theme') || localStorage.getItem('studio-design') || 'midnight';
+    const skins = ['midnight', 'minimalist', 'modern', 'tech', 'hacker'];
+    const param = new URLSearchParams(location.search).get('design') || '';
+    let t = skins.includes(param) ? param
+      : (localStorage.getItem('studio-theme') || localStorage.getItem('studio-design') || 'midnight');
     if (legacy[t]) t = legacy[t];
+    if (!skins.includes(t)) t = 'midnight';
     document.documentElement.dataset.theme = t;
     localStorage.setItem('studio-design', t);
     // First-run: wizard until setup completes (daily driving never shows it again)
