@@ -23,4 +23,4 @@ def test_models_and_settings_roundtrip():
 def test_ui_served():
     r = client.get("/")
     assert r.status_code == 200
-    assert "Autonomous YouTube Studio" in r.text
+    assert "YoVideo Maker" in r.text

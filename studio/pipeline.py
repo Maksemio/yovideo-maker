@@ -699,7 +699,7 @@ class ProductionPipeline:
                                   f"{title}, Explained Properly"],
                 "description": (f"{title} — a clear, structured breakdown.\n\n"
                                 + "\n".join(f"{c['start_sec']:.0f}s {c['title']}" for c in chapters)
-                                + f"\n\nProduced locally by Autonomous YouTube Studio "
+                                + f"\n\nProduced locally by YoVideo Maker "
                                   f"(images: {getattr(img_provider,'id','procedural')}, "
                                   f"voice: {tts_used}). Verify facts via the chapter sources before publishing."),
                 "tags": [w for w in topic.lower().replace("?", "").split() if len(w) > 3][:8],

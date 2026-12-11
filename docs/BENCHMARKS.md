@@ -28,7 +28,7 @@ Stored in the `model_benchmarks` table; provider auto-selection reads them
 - *“How gravity works explained for beginners”* (2 min target): MLX script (7 scenes),
   Kokoro voice, Whisper overlaps [1.0, 0.95, 1.0, 1.0, 1.0, 1.0, 1.0], fact-check clean, QC 100.
 - *“Why the sky is blue explained for beginners”* (1 min): MLX + Dreamlike images + Kokoro
-  + Whisper [1.0 ×4], QC 100. Sample image: `data/benchmarks/image_smoke.png`.
+  + Whisper [1.0 ×4], QC 100. Sample image: `data/benchmarks/image_smoke.png` (local file, not in repo).
 
 ## Optimization stack v2 (measured)
 

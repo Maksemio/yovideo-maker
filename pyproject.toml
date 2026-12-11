@@ -9,6 +9,8 @@ description = "Free, local-first, autonomous AI YouTube production studio for Ap
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+authors = [{ name = "YoVideo Maker contributors" }]
+keywords = ["youtube", "ai-video", "macos", "apple-silicon", "mlx", "ffmpeg", "automation"]
 dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
@@ -35,3 +37,8 @@ studio = ["assets/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.urls]
+Homepage = "https://github.com/Maksemio/yovideo-maker"
+Repository = "https://github.com/Maksemio/yovideo-maker"
+Issues = "https://github.com/Maksemio/yovideo-maker/issues"

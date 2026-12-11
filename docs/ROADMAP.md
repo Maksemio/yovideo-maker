@@ -46,10 +46,10 @@
       recovery dispatcher, cancellation, duration gate, quota pause.
 - [x] **Subtitles/music/voice v2** — bundled Inter Bold, pixel wrap, caption
       modes/presets (auto+manual), voice wiring + preview, music variety
-      engine (5 moods, per-video seeds) + import library w/ provenance.
+      engine (7 moods, per-video seeds) + import library w/ provenance.
 - [x] **Connections simplified** — OpenRouter paste-key + model picker
       (Keychain), YouTube loopback callback route, disconnects.
-- [x] **Themes/layouts** — 6 themes, 3 layouts (Sidebar/Topbar/Focus).
+- [x] **Themes/layouts** — 5 design skins (Midnight default), layout axis removed (Sidebar/Topbar/Focus).
 - [x] **Tiers v2 + installer hardening** — Entry/Balanced/Professional/Studio
       (≤16/24/32/48+ GB) single-source; persisted downloads w/ bench-check.
 - [x] **Frontend simplification** — 4 surfaces (Dashboard/Create/Library/
@@ -59,8 +59,8 @@
       atmosphere motion, beat splitting, comic style factory defaults
       (psychological mystery & dark sci-fi), fiction-aware fact-check.
 - [ ] GitHub publication — prep complete (`docs/PUBLISHING.md`); publish when ready (`gh auth login` → create `yovideo-maker` public → CI → tag).
-- [ ] FLUX.2-klein-4B benchmark completion (background track; auto-promotes)
-- [ ] Tauri desktop packaging (optional, unsigned; web app is the product form)
+- [x] FLUX.2-klein-4B benchmark completion (72.2s/img incl. load on M2 Pro; selected for Professional/Studio)
+- [x] Tauri scaffold removed from repo (web app is the product form; desktop wrapper deferred)
 - [ ] Live YouTube upload verification (needs user's Google credentials)
 
 ## Explicitly not now

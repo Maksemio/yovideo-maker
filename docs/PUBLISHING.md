@@ -1,46 +1,28 @@
-# Publishing YoVideo Maker to GitHub (future step — not done yet)
+# Publishing & releases (maintenance)
 
-The repo is kept publish-ready at all times. When you're ready:
+YoVideo Maker is public at https://github.com/Maksemio/yovideo-maker (created 2026-12-11).
 
-## 1. Pre-publish audit (automated checks)
+## Cutting a release
 
-```bash
-git status                      # working tree clean
-git ls-files | grep -E '^data/|node_modules|dist/'   # must be empty
-uv sync --extra dev && uv run pytest -q               # green
-./install.sh --dry-run          # plan prints correctly
-```
+1. Update `CHANGELOG.md`: move Unreleased items into a new `## [X.Y.Z] — YYYY-MM-DD` section.
+2. Bump versions in lockstep: `pyproject.toml`, `apps/web/package.json`, `studio/server.py` (FastAPI version).
+3. Run the full suite: `uv run pytest -q` — must be green.
+4. Tag and publish:
+   ```bash
+   git tag -a vX.Y.Z -m "YoVideo Maker vX.Y.Z"
+   git push origin master vX.Y.Z
+   gh release create vX.Y.Z --title "YoVideo Maker vX.Y.Z" --notes-file CHANGELOG.md
+   ```
+5. Watch CI (`gh run watch`) — macOS + Ubuntu must pass.
 
-Manual checks:
-- [ ] No secrets anywhere: `grep -rn "sk-or-\|GOOGLE_CLIENT_SECRET=\|api_key" --include="*.py" --include="*.md" .` (docs examples only)
-- [ ] `LICENSE` (MIT) present; `studio/assets/fonts/OFL.txt` attribution present
-- [ ] `docs/MODEL_REGISTRY.md` licences reviewed for every bundled/downloadable model
-- [x] README screenshots — `docs/screenshots/` (4 surfaces × Midnight + Dashboard in all 5 skins)
-- [ ] CHANGELOG "Unreleased" renamed to the release version/date
+## Never commit
 
-## 2. Create the public repo (one-time, ~2 minutes)
+`data/` (videos, DB), model weights, `.env` files, OAuth tokens
+(`.dev-tokens.json`), API keys, `node_modules/`, frontend `dist/` builds.
+CI runs a strict secret scan over tracked files.
 
-```bash
-brew install gh
-gh auth login                   # YOUR GitHub account (browser) — only manual step
-gh repo create yovideo-maker --public --source=. --remote=origin \
-  --description "YoVideo Maker — free, local-first autonomous AI YouTube studio for Apple Silicon. Researches topics, writes scripts, generates dark-comic art, narrates, edits and publishes videos entirely on your Mac. Zero mandatory cost." \
-  --push
-gh repo edit --add-topic youtube,ai-video,automation,macos,apple-silicon,mlx,ffmpeg,open-source,content-creation
-```
+## Repo metadata
 
-Repo **About** text (for the GitHub sidebar, ≤350 chars):
-> Free, local-first autonomous AI YouTube studio for Apple Silicon: research, script, dark-comic art, narration, editing & publishing — on your Mac, $0 mandatory cost.
-
-## 3. Verify
-
-```bash
-gh run watch                    # CI: macOS + Ubuntu matrix must go green
-gh release create v0.1.0 --title "YoVideo Maker v0.1.0" --notes-file CHANGELOG.md
-```
-
-## 4. After publishing
-
-- Pin/install the app from the repo URL in README (clone → `./install.sh`).
-- Enable GitHub Actions (done via `.github/workflows/ci.yml`), Dependabot optional.
-- Never commit `data/`, model weights, API keys, or OAuth tokens — `.gitignore` + CI secret scan guard this.
+- **Description:** YoVideo Maker — free, local-first autonomous AI YouTube studio for Apple Silicon: research, script, dark-comic art, narration, editing & publishing — on your Mac, $0 mandatory cost.
+- **Topics:** youtube, ai-video, automation, macos, apple-silicon, mlx, ffmpeg, open-source, content-creation
+- **Social preview:** optional — upload a screenshot composite via repo Settings → General (API doesn't support it).

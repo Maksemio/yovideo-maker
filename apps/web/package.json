@@ -1,7 +1,9 @@
 {
-  "name": "autonomous-youtube-studio-web",
+  "name": "yovideo-maker-web",
   "private": true,
-  "version": "0.2.0",
+  "description": "YoVideo Maker web frontend (React + TypeScript)",
+  "license": "MIT",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

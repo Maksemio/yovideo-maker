@@ -17,3 +17,12 @@ apps/web/dist/
 *.log
 studio.log
 *.tsbuildinfo
+.env.*
+*.pem
+*.key
+.mypy_cache/
+.ruff_cache/
+.vite/
+coverage/
+*.sqlite3-wal
+*.sqlite3-shm

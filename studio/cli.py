@@ -9,7 +9,7 @@ from .registry import list_models
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="studio", description="Autonomous YouTube Studio")
+    p = argparse.ArgumentParser(prog="studio", description="YoVideo Maker — autonomous AI YouTube studio")
     sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("hardware", help="probe this Mac and show the capability tier")
