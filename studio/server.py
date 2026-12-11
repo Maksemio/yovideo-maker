@@ -1288,11 +1288,12 @@ def favicon():
 
 @app.get("/")
 def root():
+    # no-store: a rebuilt frontend must never be masked by a stale cached shell
     idx = _WEB_DIST / "index.html"
     if idx.exists():
-        return FileResponse(idx)
+        return FileResponse(idx, headers={"Cache-Control": "no-store"})
     idx = STATIC / "index.html"
-    return FileResponse(idx) if idx.exists() else JSONResponse({"app": "YoVideo Maker", "ui": "missing"})
+    return FileResponse(idx, headers={"Cache-Control": "no-store"}) if idx.exists() else JSONResponse({"app": "YoVideo Maker", "ui": "missing"})
 
 
 if __name__ == "__main__":

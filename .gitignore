@@ -26,3 +26,6 @@ studio.log
 coverage/
 *.sqlite3-wal
 *.sqlite3-shm
+.yovideo-*.log
+.yovideo-*.json
+.yovideo-server.log
