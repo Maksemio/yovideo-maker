@@ -101,3 +101,13 @@ def test_wizard_has_no_model_step():
     assert "const steps = ['Channel', 'Design', 'Brand & voice', 'Autonomy']" in app_tsx
     assert "Which Mac do you have?" not in app_tsx
     assert "DesignPicker" in app_tsx  # interactive design choice inside wizard
+
+
+def test_wizard_complete_ensures_channel():
+    from studio.server import store as _s
+    _s.conn.execute("DELETE FROM channels"); _s.conn.commit()
+    assert client.get("/api/channels").json() == []
+    r = client.post("/api/wizard/complete")
+    assert r.status_code == 200
+    chans = client.get("/api/channels").json()
+    assert len(chans) == 1  # skipping wizard can never leave Settings dead-ended

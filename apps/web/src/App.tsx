@@ -1245,6 +1245,7 @@ function MusicLibrary({ channelId, channels, refresh }: any) {
 function Settings({ channels, channelId, features, setFeature, refresh, go, onRetry }: any) {
   const ch = channels.find((c: any) => c.id === channelId) || channels[0];
   const [ytStatus, setYtStatus] = useState('');
+  const [saving, setSaving] = useState(false);
   const [orStatus, setOrStatus] = useState<any>(null);
   const [orModels, setOrModels] = useState<any[]>([]);
   const loadOr = useCallback(async () => {
@@ -1258,16 +1259,32 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
       <h1>Settings</h1>
       <form className="panel form" key={ch?.id} onSubmit={async e => {
         e.preventDefault();
-        if (!ch) return;
-        const f = new FormData(e.currentTarget as HTMLFormElement);
-        const prevBrand = ch?.brand_json || {};
-        await patch(`/api/channels/${ch.id}`, { name: f.get('name'), niche: f.get('niche'), language: f.get('language'),
-          brand: { ...prevBrand, visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette'),
+        const form = e.currentTarget as HTMLFormElement;
+        const f = new FormData(form);
+        setSaving(true);
+        try {
+          const prevBrand = ch?.brand_json || {};
+          const brand = { ...prevBrand, visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette'),
                    captions: { mode: f.get('caption_mode'), preset: f.get('caption_preset') },
-                   music: { mood: f.get('music_mood'), mode: f.get('music_mood') === 'off' ? 'off' : 'generated' } } });
-        toast('Channel saved'); refresh();
+                   music: { mood: f.get('music_mood'), mode: f.get('music_mood') === 'off' ? 'off' : 'generated' } };
+          let target = ch;
+          if (!target) {
+            // No channel exists yet (fresh install / wizard skipped): create one instead of silently doing nothing.
+            target = await post('/api/channels', { name: String(f.get('name') || 'My Channel'),
+              niche: String(f.get('niche') || ''), language: String(f.get('language') || 'en') });
+            localStorage.setItem('studio-channel', target.id);
+          }
+          await patch(`/api/channels/${target.id}`, { name: f.get('name'), niche: f.get('niche'), language: f.get('language'), brand });
+          toast('✓ Channel saved');
+          refresh();
+        } catch (err: any) {
+          toast('Could not save channel: ' + err.message, 'err');
+        } finally {
+          setSaving(false);
+        }
       }}>
         <h2>Channel identity</h2>
+        {!ch && <p className="small" style={{ color: 'var(--warn)' }}>No channel yet — fill this in and press Save channel; it will create your channel.</p>}
         <label className="fl">Channel name<input name="name" defaultValue={ch?.name || ''} /></label>
         <label className="fl">Niche<input name="niche" defaultValue={ch?.niche || ''} /></label>
         <label className="fl">Language<input name="language" defaultValue={ch?.language || 'en'} /></label>
@@ -1290,7 +1307,7 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
           </select></label>
         <label className="fl check"><input type="checkbox" defaultChecked={!!ch?.locked}
           onChange={async e => { if (ch) { await patch(`/api/channels/${ch.id}`, { locked: e.target.checked }); toast(e.target.checked ? 'Niche locked' : 'Niche unlocked', 'info'); refresh(); } }} /> Lock niche (Autopilot rejects off-niche topics)</label>
-        <button className="btn primary" type="submit"><Save size={15} /> Save channel</button>
+        <button className="btn primary" type="submit" disabled={saving}><Save size={15} /> {saving ? 'Saving…' : 'Save channel'}</button>
       </form>
 
       <div className="panel form">

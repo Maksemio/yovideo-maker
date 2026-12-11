@@ -787,6 +787,9 @@ def wizard_state():
 @app.post("/api/wizard/complete")
 def wizard_complete(request: Request):
     _check_token(request)
+    # Skipping/completing the wizard must still leave a usable channel behind
+    # (previously: skip with no channel → Settings form silently dead-ended).
+    store.ensure_default_channel()
     store.set_feature("WIZARD_DONE", "1")
     return {"done": True}
 
