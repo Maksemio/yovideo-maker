@@ -4,6 +4,14 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 stopped=0
+# 0) if running as the launchd background service, unload it first
+#    (otherwise KeepAlive would instantly respawn the server)
+if launchctl print "gui/$(id -u)/com.yovideo.studio" >/dev/null 2>&1; then
+  echo "Unloading background service com.yovideo.studio …"
+  launchctl bootout "gui/$(id -u)/com.yovideo.studio" 2>/dev/null || true
+  stopped=1
+  sleep 1
+fi
 # 1) wake any suspended (Ctrl-Z / SIGTSTP) instances so signals can land
 pkill -CONT -f "studio serve" 2>/dev/null || true
 pkill -CONT -f "studio.server" 2>/dev/null || true

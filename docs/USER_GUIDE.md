@@ -49,10 +49,21 @@ chapters land in **Library** (`data/videos/<id>/`).
 needed), poll feeds, generate a deep research report for a topic, queue ideas.
 Import CSVs (YouTube Studio exports) under Research → Import for private analytics.
 
-**Autopilot (Autopilot tab):** enable the scheduler, set cycles
-(research/production/snapshots), let it run. It picks the best queued idea,
-produces it, QCs it, then uploads (if connected + Auto-upload on) or exports
-locally. **Emergency stop** is one click and always works.
+**Autopilot (Create → Auto):** ONE master switch + ONE schedule ("Full auto
+cycle": research → make → review). Turning Autopilot ON enables the cycle
+schedule too — they're always kept in sync. Every cycle always attempts a
+video (best competitor topic, or a niche topic when no competitors are
+configured). It QCs the video, then uploads (if YouTube connected +
+Auto-upload on) or exports locally — simulator receipts are labelled
+"SIMULATED — not on YouTube", never passed off as uploads. **Emergency stop**
+is one click and turns both switches off.
+
+**Background service (recommended):** schedules only fire while the server
+process is alive. `./service.sh install` registers a macOS launchd agent
+(starts at login, auto-restarts, survives terminal close). `./service.sh
+status` shows service + scheduler heartbeat. Settings → "Background service"
+shows the same state in the UI. `./stop.sh` unloads the service too;
+`./service.sh uninstall` removes it permanently.
 
 ## Feature toggles (Autopilot / Settings)
 
@@ -119,7 +130,7 @@ in Autopilot decides cloud-first vs local-first.
 - **Model download slow:** downloads resume from cache — just re-run `studio benchmark`.
 - **Low disk:** `data/` + HF cache sizes are in System Health; delete old videos freely (DB keeps provenance).
 - **Quota exhausted (API/OpenRouter free):** the studio falls back to local providers automatically and logs it.
-- **Mac sleeps:** scheduled cycles catch up on wake, exactly once. Nothing runs while asleep/off — by design.
+ **Mac sleeps:** scheduled cycles catch up on wake, exactly once. Nothing runs while asleep/off — by design. If the server was stopped (not just asleep), a due cycle fires on the next start (within ~60s of boot) — with the background service installed, that restart is automatic.
 - **Reset everything:** stop server, delete `data/` (videos + DB) — models in HF cache stay for reuse.
 
 ## Honest limits

@@ -6,6 +6,8 @@ Deterministic workflow conducting provider tools — never a free-running agent.
 from __future__ import annotations
 
 import json
+import logging
+import os as _os
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,6 +15,171 @@ from pathlib import Path
 from . import providers as prov
 from .research import score_idea
 from . import render as render_mod
+
+logger = logging.getLogger("yovideo.pipeline")
+
+
+def autopilot_models_ready(store) -> tuple[bool, str]:
+    """Autopilot honesty gate: never silently degrade to template script /
+    procedural art / mock voice. Ready = a real LLM (downloaded MLX or an
+    OpenRouter key) AND a benchmarked real image model. Env-forced builtin
+    providers (tests) pass through."""
+    if _os.environ.get("STUDIO_LLM_PROVIDER") == "template" and \
+            _os.environ.get("STUDIO_IMAGE_PROVIDER") == "procedural":
+        return True, ""
+    try:
+        from .downloads import is_model_downloaded
+        _llm_ok = any(is_model_downloaded(m, store)
+                      for m in ("mlx-qwen3-8b-4bit", "mlx-qwen3-4b-4bit")) or \
+            bool(_os.environ.get("OPENROUTER_API_KEY"))
+    except Exception as e:
+        logger.warning("llm readiness check failed: %s", e)
+        _llm_ok = False
+    _img_ok = prov._bench_ok(store, "flux.2-klein-4b") or prov._bench_ok(store, "dreamlike-photoreal-2.0")
+    if not _llm_ok:
+        return False, "no real LLM ready (MLX model not downloaded/benchmarked and no OpenRouter key)"
+    if not _img_ok:
+        return False, "no real image model ready (FLUX/Dreamlike not downloaded+benchmarked on this Mac)"
+    return True, ""
+
+_TAG_STOP = {"the", "and", "from", "with", "into", "that", "this", "what", "when", "your", "you", "are", "was", "were", "has", "have", "its", "it", "a", "an", "of"}
+
+
+def _fmt_ts(sec: float) -> str:
+    """YouTube chapter timestamp: m:ss (a bare '90s' does NOT parse as a chapter)."""
+    sec = max(0, int(sec or 0))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def clean_display_title(raw: str, fallback_topic: str) -> str:
+    """The title viewers see. Strips meta prefixes; never an explainer shell."""
+    t = " ".join(str(raw or "").split()).strip().strip("“”\"\'")
+    for pre in ("Deep dive:", "Deep Dive:", "Understanding ", "Video: "):
+        if t.lower().startswith(pre.lower()):
+            t = t[len(pre):].strip()
+            break
+    if not t or len(t) < 4:
+        t = " ".join(str(fallback_topic or "Untitled").split()).strip()
+        if t.lower().startswith("deep dive:"):
+            t = t.split(":", 1)[1].strip() or t
+    if len(t) > 100:
+        t = t[:97].rsplit(" ", 1)[0].strip()
+    return t.rstrip(" .") or "Untitled"
+
+
+def sanitize_chapters(chapters: list) -> list:
+    """Professional chapter list: deduped single-line titles (<=48 chars),
+    merged when <40s apart, capped at 14 — YouTube renders these verbatim,
+    so LLM section spam ('The X That Wasn't There' x8) must not ship."""
+    out: list = []
+    seen: dict = {}
+    for c in chapters or []:
+        t = " ".join(str(c.get("title", "")).split()).strip()[:48] or "Chapter"
+        start = float(c.get("start_sec", 0) or 0)
+        if out and start - float(out[-1]["start_sec"]) < 40:
+            continue  # too close to previous chapter — merge
+        n = seen.get(t.lower(), 0)
+        seen[t.lower()] = n + 1
+        if n:
+            t = f"{t} ({n + 1})"
+        out.append({"title": t, "start_sec": round(start, 1)})
+    if len(out) > 14:
+        keep = out[:2] + out[2:-1:2][:10] + out[-2:]
+        out = sorted(keep, key=lambda c: c["start_sec"])
+    if out:
+        out[0]["start_sec"] = 0.0
+    return out
+
+
+_TITLE_CURIO = ("secret", "hidden", "never", "impossible", "last", "discovered", "truth",
+                "vanished", "missing", "forbidden", "unknown", "silent", "whisper")
+
+
+def score_title_candidate(t: str) -> float:
+    """Packaging score: curiosity + specificity - verbosity. Deterministic."""
+    tl = (t or "").lower()
+    score = 0.0
+    score += 3.0 * sum(1 for w in _TITLE_CURIO if w in tl)
+    score += 2.0 if any(ch.isdigit() for ch in tl) else 0.0
+    score += 1.5 if ("?" in (t or "")) else 0.0
+    score += 1.0 if 25 <= len(t or "") <= 60 else 0.0
+    if len(t or "") > 70:
+        score -= 2.0
+    if len(t or "") > 90:
+        score -= 3.0
+    return score
+
+
+def build_tags(display_title: str, topic: str, niche: str) -> list[str]:
+    """Real YouTube tags: the title phrase + genre tags from the niche +
+    cleaned title/topic words. Capped to YouTube limits (~500 chars total)."""
+    tl = (niche or "").lower()
+    genre_rules = [
+        (("science fiction", "sci-fi"), ["science fiction story", "sci-fi story", "space mystery"]),
+        (("cosmic horror",), ["cosmic horror"]),
+        (("psychological",), ["psychological mystery"]),
+        (("horror",), ["horror story"]),
+        (("mystery",), ["mystery story"]),
+        (("fiction", "stories", "story"), ["original story"]),
+        (("comic", "graphic novel"), ["graphic novel", "dark comic"]),
+        (("space", "planet", "alien"), ["deep space"]),
+    ]
+    tags: list[str] = []
+    def _add(t):
+        t = " ".join(str(t).split()).strip(" ,")
+        if t and len(t) <= 60 and t.lower() not in {x.lower() for x in tags}:
+            tags.append(t)
+    _add(display_title)
+    for keys, gs in genre_rules:
+        if any(k in tl for k in keys):
+            for g in gs:
+                _add(g)
+    for w in f"{display_title} {topic}".lower().replace(":", " ").replace("?", "").split():
+        w = w.strip(",.!\"'")
+        if len(w) > 2 and w not in _TAG_STOP:
+            _add(w)
+    out, total = [], 0
+    for t in tags:
+        if len(out) >= 15 or total + len(t) + 1 > 480:
+            break
+        out.append(t); total += len(t) + 1
+    return out
+
+
+def build_description(*, display_title: str, niche: str, chapters: list, first_narration: str, fiction: bool) -> str:
+    """Channel-ready description: hook first, real m:ss chapters, no provider
+    leakage. Under YouTube's 5,000-char limit."""
+    lines: list[str] = []
+    if fiction:
+        hook = " ".join(str(first_narration or "").split())
+        if hook:
+            # first two sentences as the hook
+            parts = hook.replace("?", "?|").replace("!", "!|").replace(".", ".|").split("|")
+            hook = "".join(parts[:2]).strip()[:300]
+        genre_bits = [g for g, keys in (("science-fiction", ("science fiction", "sci-fi")),
+                                        ("mystery", ("mystery",)), ("cosmic horror", ("horror",)),
+                                        ("psychological", ("psychological",))) if any(k in (niche or "").lower() for k in keys)]
+        genre = " ".join(genre_bits) if genre_bits else "original"
+        lines.append(hook or f"{display_title} — an {genre} story.")
+        lines.append("")
+        lines.append(f"An original {genre} story.")
+    else:
+        lines.append(f"{display_title} — a clear, structured breakdown.")
+    if chapters:
+        lines.append("")
+        lines.append("Chapters:")
+        for c in chapters:
+            lines.append(f"{_fmt_ts(c.get('start_sec', 0))} {c.get('title', '')}")
+    tags = build_tags(display_title, display_title, niche)
+    hashtags = " ".join("#" + t.replace(" ", "") for t in tags
+                         if len(t.replace(" ", "")) <= 25 and t.replace(" ", "").isalnum())[:120]
+    lines.append("")
+    if fiction:
+        lines.append("Subscribe for more stories like this.")
+    if hashtags:
+        lines.append(hashtags)
+    desc = "\n".join(lines)
+    return desc[:4900]
 
 
 # ---------------------------------------------------------------- QC ------
@@ -94,7 +261,7 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
     checks.append({"name": "duration_positive", "pass": dur > 0, "detail": f"{dur}s"})
     if target_minutes:
         exp = target_minutes * 60
-        checks.append({"name": "duration_vs_target", "pass": exp * 0.6 <= dur <= exp * 1.5,
+        checks.append({"name": "duration_vs_target", "pass": exp * 0.95 <= dur <= exp * 1.6,
                        "detail": f"actual {round(dur)}s vs target ~{round(exp)}s"})
     checks.append({"name": "resolution_ok", "pass": (info.get("width") or 0) >= int(target_width * 0.9),
                    "detail": f"{info.get('width')}x{info.get('height')} (target {target_width}w)"})
@@ -242,6 +409,9 @@ def split_beats(scenes: list[dict], beat_words: int = 34) -> list[dict]:
 STAGES = ["research", "script", "factcheck", "storyboard", "images", "tts", "stt_verify", "render", "qc", "thumbnail"]
 
 
+_PRODUCTION_LOCK = __import__("threading").Lock()
+
+
 class ProductionPipeline:
     def __init__(self, store, data_dir: Path):
         self.store = store
@@ -276,9 +446,16 @@ class ProductionPipeline:
         return cp
 
     def run(self, job_id: str) -> dict:
+        # ONE production at a time per process (RAM budget + no duplicate
+        # renders): dispatch threads and the scheduler tick serialize here.
+        with _PRODUCTION_LOCK:
+            return self._run_locked(job_id)
+
+    def _run_locked(self, job_id: str) -> dict:
         import time as _time
         _t_start = _time.time()
         stage_timings: dict[str, float] = {}
+        degraded: list[str] = []  # honesty ledger: every silent-fallback downgrade, surfaced on the video
         job = self.store.get_job(job_id)
         if not job:
             raise ValueError(f"job {job_id} not found")
@@ -291,7 +468,7 @@ class ProductionPipeline:
         target_minutes = float(payload.get("target_minutes", 1.0))
         # output resolution: payload > channel brand > 720p default
         _brand = channel.get("brand_json") if isinstance(channel.get("brand_json"), dict) else {}
-        _res = str(payload.get("resolution") or (_brand or {}).get("output_resolution") or "1280x720")
+        _res = str(payload.get("resolution") or (_brand or {}).get("output_resolution") or "1920x1080")
         try:
             target_w, target_h = (int(x) for x in _res.lower().split("x"))
         except Exception:
@@ -317,6 +494,23 @@ class ProductionPipeline:
             pass
 
         try:
+            # 0 autopilot honesty gate: models ready, or pause LOUDLY (the
+            # manual endpoint 409s the same way; autopilot previously bypassed
+            # it and silently degraded to template/procedural/mock).
+            if payload.get("autopilot") and not payload.get("force"):
+                _ready, _why = autopilot_models_ready(self.store)
+                if not _ready:
+                    self.store.update_job(job_id, state="paused",
+                                          error=f"Autopilot paused: {_why}. Finish model installs (Dashboard), then it retries next cycle.")
+                    self.store.update_video(video_id, status="paused_models", metadata={"error": _why})
+                    self.store.log_event("production_paused_models", f"Video paused — models not ready: {_why}",
+                                         channel_id=job["channel_id"], video_id=video_id, job_id=job_id, actor="autopilot")
+                    return {"status": "paused_models", "video_id": video_id}
+            # Stage-exclusive RAM budget: only the LLM lives during script work
+            try:
+                prov.free_heavy_models(except_kind="llm")
+            except Exception:
+                logger.warning("pre-script model unload failed", exc_info=True)
             # 1 research / idea gate ------------------------------------
             if "idea" not in cp:
                 cp = self._ckpt(job, stage="research")  # label BEFORE scoring work
@@ -325,7 +519,7 @@ class ProductionPipeline:
                 cp = self._ckpt(job, idea=idea)
                 job = self.store.get_job(job_id)
                 _deep = payload.get("deep_score")
-                if idea["score"] < 55 and not (_deep and _deep >= 55) and not payload.get("force"):
+                if idea["score"] < 55 and not (_deep and _deep >= 55) and not payload.get("force") and not payload.get("force_gates"):
                     self.store.update_job(job_id, state="paused",
                                           error=f"Weak idea (score {idea['score']}). "
                                                 "Resubmit with force=true or a sharper angle.")
@@ -335,7 +529,7 @@ class ProductionPipeline:
                 # rejects off-niche topics regardless of phrasing tricks.
                 _locked = bool(channel.get("locked"))
                 _relevance = (idea.get("breakdown") or {}).get("channel_relevance", 0)
-                if _locked and _relevance < 18 and not payload.get("force"):
+                if _locked and _relevance < 18 and not payload.get("force") and not payload.get("force_gates"):
                     self.store.update_job(job_id, state="paused",
                                           error=f"Niche lock: relevance {_relevance} < 18 for locked channel.")
                     self.store.update_video(video_id, status="paused_niche_lock", metadata={"idea": idea})
@@ -365,6 +559,8 @@ class ProductionPipeline:
                         _ctx_parts.append("Related competitor videos: " + "; ".join(f"'{t}'" for t in _ex[:4]))
                     if _rc.get("original_angle_hint"):
                         _ctx_parts.append(f"Suggested original angle: {_rc['original_angle_hint']}")
+                    if _rc.get("premise"):
+                        _ctx_parts.append(f"Story premise to realise faithfully: {_rc['premise']}")
                     if _ev.get("own_history_note"):
                         _ctx_parts.append(f"Channel history: {_ev['own_history_note']}.")
                 _research_ctx = "\n".join(_ctx_parts)
@@ -389,12 +585,34 @@ class ProductionPipeline:
                                               error=f"Cloud brain unavailable ({e}). Reconnect OpenRouter or set BRAIN_BOOST=local.")
                         self.store.update_video(video_id, status="paused_quota", metadata={"error": str(e)})
                         return {"status": "paused_quota", "video_id": video_id}
+                    if payload.get("autopilot") and not payload.get("force"):
+                        self.store.update_job(job_id, state="paused",
+                                              error=f"Autopilot paused: real LLM failed ({type(llm).__name__}: {e}). "
+                                                    "No template fallback in Auto mode — fix the model/key, it retries next cycle.")
+                        self.store.update_video(video_id, status="paused_llm", metadata={"error": str(e)})
+                        self.store.log_event("production_paused_llm", f"Video paused — LLM failed, no silent template fallback: {e}",
+                                             channel_id=job["channel_id"], video_id=video_id, job_id=job_id, actor="autopilot")
+                        return {"status": "paused_llm", "video_id": video_id}
+                    degraded.append(f"template script fallback ({type(llm).__name__} failed: {e})")
                     script = prov.TemplateLLM().write_script(topic, niche, target_minutes)
                     script["provider_note"] = f"{type(llm).__name__} failed ({e}); template fallback used"
                 # duration gate: word count must roughly match the requested length
                 def _words(s):
                     return sum(len(sc.get("narration", "").split()) for sc in s.get("scenes", []))
-                _expected = max(30, int(150 * target_minutes))
+                # Calibrate to the REAL narration pace (Kokoro ≈185wpm measured,
+                # not the assumed 150): a 10-min target must PLAY ≥10:00.
+                _tts_env = _os.environ.get("STUDIO_TTS_PROVIDER", "")
+                _brand_voice = ""
+                try:
+                    _bv = channel.get("brand_json") if isinstance(channel.get("brand_json"), dict) else {}
+                    _brand_voice = str((_bv or {}).get("voice") or "")
+                except Exception:
+                    _brand_voice = ""
+                _wpm = 185.0 if (_tts_env == "kokoro" or str(payload.get("voice") or "").startswith("kokoro")
+                                 or _brand_voice.startswith("kokoro") or (not _tts_env and not _brand_voice)) else 150.0
+                if _tts_env == "say":
+                    _wpm = 165.0
+                _expected = max(30, int(target_minutes * _wpm * 1.10))
                 _w = _words(script)
                 _ratio = round(_w / _expected, 2) if _expected else 0
                 if (_ratio < 0.6 or _ratio > 1.5) and not isinstance(llm, prov.TemplateLLM):
@@ -404,7 +622,57 @@ class ProductionPipeline:
                             script = _fix
                             _w = _words(script); _ratio = round(_w / _expected, 2)
                     except Exception:
-                        pass
+                        logger.warning("duration rewrite pass failed", exc_info=True)
+                # Lengthening loop: real LLMs under-deliver long scripts (output
+                # caps / short scenes) — append continuation chunks until the
+                # word count matches the target. Without this a 10-min video
+                # silently renders at ~3.5 min and fails QC duration.
+                _cont_rounds = 0
+                _small_chunks = 0
+                while _ratio < 0.92 and _cont_rounds < 9 and not isinstance(llm, prov.TemplateLLM):
+                    _remaining_min = max(1.0, (_expected - _w) / _wpm)
+                    _last = (script["scenes"][-1].get("narration", "") if script.get("scenes") else "")
+                    _secs = ", ".join(dict.fromkeys(str(x.get("section", "")) for x in script["scenes"] if x.get("section")))
+                    _ctx2 = (_research_ctx + f"\nContinue this exact same video script. "
+                                             f"Sections so far: {_secs}. "
+                                             f"Previous part ended with: \"{_last[:220]}\" "
+                                             f"Write the NEXT part only (new scenes continuing seamlessly, "
+                                             f"new section titles — do not repeat earlier scenes, titles, or phrasing). "
+                                             f"Aim for about {_remaining_min:.0f} more minutes.")
+                    _chunk = None
+                    _last_err = None
+                    for _attempt in range(3):
+                        _mins_try = min(_remaining_min, 3.5) / (2 ** _attempt)
+                        try:
+                            try:
+                                _chunk = llm.write_script(topic, niche, _mins_try, context=_ctx2, language=_language)
+                            except TypeError:
+                                _chunk = llm.write_script(topic, niche, _mins_try)
+                            break
+                        except Exception as e:
+                            # truncated/invalid JSON on long chunks: retry with
+                            # a HALVED ask (smaller output fits reliably)
+                            _last_err = e
+                            logger.warning("continuation chunk (%.1f min) failed: %s — retrying halved", _mins_try, e)
+                    if _chunk is None:
+                        degraded.append(f"script continuation failed ({_last_err}); video shorter than target")
+                        break
+                    _before = _w
+                    for _sc in _chunk.get("scenes", []):
+                        _sc["index"] = len(script["scenes"])
+                        script["scenes"].append(_sc)
+                    script.setdefault("claims", []).extend(_chunk.get("claims") or [])
+                    _w = _words(script); _ratio = round(_w / _expected, 2) if _expected else 0
+                    _cont_rounds += 1
+                    if _w - _before < 40:
+                        _small_chunks += 1
+                        if _small_chunks >= 2:
+                            degraded.append("script continuation stalled (<40 words twice); accepting shorter script")
+                            break
+                    else:
+                        _small_chunks = 0
+                if _cont_rounds:
+                    script["duration_check_rounds"] = _cont_rounds
                 script["duration_check"] = {"words": _w, "expected_words": _expected,
                                             "ratio": _ratio, "ok": 0.6 <= _ratio <= 1.5}
                 # 2b fact-check: one repair pass on flagged scenes, then re-flag
@@ -434,6 +702,7 @@ class ProductionPipeline:
                                 sc["narration"] = str(by_scene[sc["index"]]).strip()
                         script["factcheck_repair"] = "applied"
                     except Exception as e:
+                        degraded.append(f"fact-check repair failed: {e}")
                         script["factcheck_repair"] = f"failed: {e}"
                 _fictional = any(k in (niche + " " + topic).lower() for k in
                                  ("mystery", "sci-fi", "science fiction", "story", "stories", "fiction", "tale", "horror"))
@@ -463,29 +732,83 @@ class ProductionPipeline:
             if isinstance(_brand, dict) and _brand.get("palette"):
                 _style_bible = f"{_style_bible} palette: {_brand['palette']}".strip()
             enhanced = cp.get("enhanced_prompts")
+            _char_bible = cp.get("character_bible")
             if enhanced is None:
                 cp = self._ckpt(job, stage="images")  # label BEFORE prompt-enhancement LLM call
                 job = self.store.get_job(job_id)
                 try:
                     _llm = prov.get_llm_provider(strict_free=self.store.strict_free_mode, store=self.store)
+                    if _char_bible is None:
+                        _char_bible = prov.extract_character_bible(cp["script"]["scenes"], _llm)
                     _briefs = [sc["image_prompt"] for sc in cp["storyboard"]]
                     _enh = prov.enhance_image_prompts(_briefs, _style_bible, _llm,
-                                                     context=f"Video topic: {topic}. Channel niche: {niche}.")
+                                                     context=f"Video topic: {topic}. Channel niche: {niche}.",
+                                                     characters=_char_bible)
                     enhanced = {str(k): v for k, v in _enh.items()}
-                except Exception:
+                except Exception as e:
+                    logger.warning("image prompt enhancement failed: %s", e)
+                    degraded.append("image prompt enhancement failed (raw prompts used)")
                     enhanced = {}
-                cp = self._ckpt(job, stage="images", enhanced_prompts=enhanced)
+                    _char_bible = _char_bible or []
+                cp = self._ckpt(job, stage="images", enhanced_prompts=enhanced, character_bible=_char_bible)
                 job = self.store.get_job(job_id)
-            # generation ladder: generate below target, upscale to target
+            _char_bible = _char_bible or []
+            # generation ladder (fast): generate LOW (576p), upscale+sharpen to
+            # the 1080p target — painterly style survives the upscale, and each
+            # panel renders ~2x faster than native-res generation.
             if target_h <= 720:
                 gen_w, gen_h = 1024, 576
             elif target_h <= 1080:
                 gen_w, gen_h = 1024, 576
-            elif target_h <= 1440:
-                gen_w, gen_h = 1280, 720
             else:
                 gen_w, gen_h = 1280, 720
             upscaler = prov.get_upscaler()
+            # Stage-exclusive: only FLUX resident during image generation
+            try:
+                prov.free_heavy_models(except_kind="image")
+            except Exception:
+                logger.warning("model unload before image stage failed", exc_info=True)
+            # Character reference sheets (Flux2Klein image= conditioning):
+            # one approved portrait per recurring character, reused as the
+            # visual identity anchor for every panel they appear in.
+            _char_sheets: dict = {}
+            _use_ref = _os.environ.get("STUDIO_REF_CONDITIONING", "0") == "1"
+            _want_sheets = _use_ref or True  # sheets are cheap one-time; selective use below
+            if _want_sheets and _char_bible and not str(getattr(img_provider, "id", "")).startswith("procedural"):
+                _sheet_dir = vdir / "characters"
+                for _c in _char_bible:
+                    _slug = "".join(ch if ch.isalnum() else "_" for ch in str(_c.get("name", "char")).lower())[:24]
+                    _sheet = _sheet_dir / f"{_slug}.png"
+                    if not _sheet.exists():
+                        try:
+                            _sheet_dir.mkdir(parents=True, exist_ok=True)
+                            _sheet_prompt = (f"character portrait reference sheet, front view, "
+                                             f"{_c.get('descriptor', '')}, {_style_bible}, plain dark background, no text")
+                            img_provider.generate(_sheet_prompt, _sheet, width=768, height=768,
+                                                  seed=prov.scene_seed(video_id, 0, str(_c.get("name")), 999))
+                        except TypeError:
+                            try:
+                                img_provider.generate(_sheet_prompt, _sheet, width=768, height=768)
+                            except Exception as e:
+                                logger.warning("character sheet failed for %s: %s", _c.get("name"), e)
+                                continue
+                        except Exception as e:
+                            logger.warning("character sheet failed for %s: %s", _c.get("name"), e)
+                            continue
+                    if _sheet.exists():
+                        _char_sheets[str(_c.get("name"))] = _sheet
+            # unique-prompt ledger (seeded from already-generated assets on resume)
+            import hashlib as _hl
+            _prompt_counts: dict = {}
+            try:
+                for _a in self.store.list_assets(video_id):
+                    if _a.get("kind") == "image":
+                        _p = (_a.get("provenance") or {}).get("prompt")
+                        if _p:
+                            _h = _hl.md5(str(_p).encode()).hexdigest()
+                            _prompt_counts[_h] = _prompt_counts.get(_h, 0) + 1
+            except Exception:
+                logger.warning("could not seed prompt ledger from assets", exc_info=True)
             for sc in cp["storyboard"]:
                 if sc["index"] in done_idx:
                     continue
@@ -493,15 +816,38 @@ class ProductionPipeline:
                 img_path = vdir / f"scene_{sc['index']:04d}.png"
                 prov_used = getattr(img_provider, "id", "procedural-pillow")
                 prompt = enhanced.get(str(sc["index"])) or sc["image_prompt"]
+                # Guaranteed-unique prompts: LLM enhancement repeats prompts
+                # across beats, and beats split from one scene share a brief —
+                # identical prompt => identical seed => duplicate stills (QC
+                # images_not_duplicated). Vary repeats with scene specifics.
+                _phash = _hl.md5(prompt.encode()).hexdigest()
+                _var = _prompt_counts.get(_phash, 0)  # nth occurrence -> seed variation n (prompt text stays clean)
+                _prompt_counts[_phash] = _var + 1
+                _matched_char = prov.matched_character(prompt, sc.get("narration", ""), _char_bible)
+                _seed = prov.scene_seed(video_id, int(sc["index"]), _matched_char, _var)
+                _ref = _char_sheets.get(_matched_char) if _matched_char else None
+                if _ref is None and _char_sheets and _matched_char:
+                    _ref = _char_sheets.get(_matched_char)
+                # selective: reference conditioning costs ~2x/panel — only for close-ups
+                if _ref is not None and not any(k in prompt.lower() for k in ("close-up", "close up", "portrait", "face", "headshot")):
+                    _ref = None
                 gen_info = {"gen": f"{gen_w}x{gen_h}", "target": f"{target_w}x{target_h}",
-                            "seed": prov.stable_seed(prompt)}
+                            "seed": _seed, "character": _matched_char,
+                            "ref_sheet": bool(_ref), "variation": _var}
                 try:
                     try:
-                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h, seed=prov.stable_seed(prompt))
+                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h, seed=_seed, ref_image=_ref)
                     except TypeError:
-                        img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h)
-                except Exception:
+                        try:
+                            img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h, seed=_seed)
+                        except TypeError:
+                            img_provider.generate(prompt, raw_path, width=gen_w, height=gen_h)
+                except Exception as e:
                     # guaranteed fallback: never fail a whole video on one provider
+                    logger.warning("image provider failed for scene %s: %s", sc.get("index"), e)
+                    _d = f"procedural image fallback for scene(s) (provider error: {e})"
+                    if _d not in degraded:
+                        degraded.append(_d)
                     prov.ProceduralImageProvider().generate(sc["image_prompt"], raw_path)
                     prov_used = "procedural-pillow (fallback)"
                 # upscale small-gen to target (always available Lanczos fallback)
@@ -521,6 +867,10 @@ class ProductionPipeline:
                 job = self.store.get_job(job_id)
             stage_timings["images"] = round(_time.time() - _t_start, 1)
 
+            try:
+                prov.free_heavy_models(except_kind="tts")
+            except Exception:
+                logger.warning("model unload before TTS failed", exc_info=True)
             # 5 tts (brand voice wired; provider recorded once, reused on resume
             # so QC never certifies old mock audio under a new provider's name)
             _brand_tts = channel.get("brand_json") if isinstance(channel.get("brand_json"), dict) else {}
@@ -545,7 +895,11 @@ class ProductionPipeline:
                 audio_path = vdir / f"scene_{sc['index']:04d}.wav"
                 try:
                     res = tts_provider.synthesize(sc["narration"], audio_path)
-                except Exception:
+                except Exception as e:
+                    logger.warning("TTS failed for scene %s: %s", sc.get("index"), e)
+                    _d = f"mock tone-TTS fallback (provider error: {e})"
+                    if _d not in degraded:
+                        degraded.append(_d)
                     res = prov.MockTTSProvider().synthesize(sc["narration"], audio_path)
                     tts_used = "mock-tone-tts (fallback)"
                 audio_path = Path(res.get("path", audio_path))
@@ -562,11 +916,14 @@ class ProductionPipeline:
                                 progress={"tts_done": len(tts_assets), "tts_total": len(cp["storyboard"])})
                 job = self.store.get_job(job_id)
 
+            try:
+                prov.free_heavy_models()
+            except Exception:
+                logger.warning("model unload before STT verify failed", exc_info=True)
             # 5b STT verification: transcribe real narration, compare to script
             if "stt_verify" not in cp:
                 cp = self._ckpt(job, stage="stt_verify")  # label BEFORE the Whisper pass
                 job = self.store.get_job(job_id)
-                import os as _os
                 want = _os.environ.get("STUDIO_VERIFY_STT", "auto")
                 use_whisper = want == "mlx-whisper" or (
                     want == "auto" and prov._bench_ok(self.store, "mlx-whisper"))
@@ -610,6 +967,7 @@ class ProductionPipeline:
                                 "index": sc["index"], "overlap": _word_overlap(sc["narration"], heard),
                                 "heard": heard[:200], "word_timings": wt})
                     except Exception as e:
+                        degraded.append(f"Whisper verification failed ({e}); script-aligned timings used")
                         report["mode"] = f"mlx-whisper failed ({e}); script-aligned fallback"
                         report["scenes"] = []
                 cp = self._ckpt(job, stage="stt_verify", stt_verify=report)
@@ -652,6 +1010,8 @@ class ProductionPipeline:
                 _caps = {**(channel.get("brand_json", {}).get("captions") or {} if isinstance(channel.get("brand_json"), dict) else {}),
                          **(payload.get("captions") or {})}
                 _cap_mode = _caps.get("mode") or "burned"
+                if payload.get("autopilot") and not _caps.get("preset"):
+                    _caps = {**_caps, "preset": "karaoke"}
                 _cap_style = {k: v for k, v in _caps.items() if k != "mode"}
                 if _caps.get("preset") and "preset" not in _cap_style:
                     _cap_style["preset"] = _caps["preset"]
@@ -659,16 +1019,56 @@ class ProductionPipeline:
                         **(payload.get("music") or {})}
                 _music_arg = True
                 _niche_l = (niche + " " + topic).lower()
-                _mood = _mus.get("mood") or ("dark" if any(k in _niche_l for k in ("dark", "mystery", "noir", "horror", "sci-fi")) else "calm")
-                _music_info = {"mode": "generated", "mood": _mood}
-                if _mus.get("mode") == "off":
+                if _mus.get("mood"):
+                    _mood = _mus["mood"]
+                else:
+                    _tone_text = " ".join(sc.get("narration", "") + " " + sc.get("section", "")
+                                           for sc in cp["script"]["scenes"]).lower()
+                    _mood_scores = {
+                        "dark": sum(_tone_text.count(w) for w in ("dark", "shadow", "death", "dead", "void", "blood", "scream", "terror", "horror", "silence")),
+                        "cinematic": sum(_tone_text.count(w) for w in ("chase", "escape", "battle", "storm", "explosion", "run", "falling")),
+                        "inspirational": sum(_tone_text.count(w) for w in ("hope", "dawn", "home", "light", "return", "alive", "morning")),
+                        "calm": sum(_tone_text.count(w) for w in ("quiet", "gentle", "slowly", "soft")),
+                    }
+                    _mood = max(_mood_scores, key=_mood_scores.get) if max(_mood_scores.values()) > 0 else \
+                        ("dark" if any(k in _niche_l for k in ("dark", "mystery", "noir", "horror", "sci-fi")) else "calm")
+                # Music modes (Settings → Music):
+                #  auto (default): rotate the user's imported library per video
+                #    (never same track back-to-back, random start offset); if the
+                #    library is empty, fall back to an ultra-light generated bed.
+                #  import: one specific track.  generated: light bed.  off: none.
+                _music_info = {"mode": "auto", "mood": _mood}
+                _music_arg = "generated-light"
+                _music_offset = 0.0
+                _mode = str(_mus.get("mode") or "auto")
+                if _mode == "off":
                     _music_arg = False; _music_info = {"mode": "off"}
-                elif _mus.get("mode") == "import" and _mus.get("track"):
+                elif _mode == "import" and _mus.get("track"):
                     _track = self.data_dir / "music" / Path(str(_mus["track"])).name
                     if _track.exists():
                         _music_arg = _track; _music_info = {"mode": "import", "track": _track.name}
                     else:
-                        _music_info = {"mode": "generated-fallback (import track missing)", "mood": _mood}
+                        _music_info = {"mode": "light-generated (import track missing)", "mood": _mood}
+                elif _mode == "generated":
+                    _music_info = {"mode": "light-generated", "mood": _mood}
+                if _mode in ("auto", "import") and _music_arg == "generated-light":
+                    try:
+                        _lib = sorted(f for f in (self.data_dir / "music").glob("*")
+                                      if f.is_file() and f.suffix.lower() in (".mp3", ".wav", ".flac", ".ogg", ".m4a"))
+                    except Exception:
+                        _lib = []
+                    if _lib:
+                        _h = prov.stable_seed(video_id)
+                        _pick = _lib[_h % len(_lib)]
+                        _prev = self.store.feature(f"LAST_MUSIC_TRACK:{job['channel_id']}", "")
+                        if len(_lib) > 1 and _pick.name == _prev:
+                            _pick = _lib[(_h + 1) % len(_lib)]
+                        _music_offset = float((_h // 7) % 180)
+                        _music_arg = _pick
+                        _music_info = {"mode": "library-rotate", "track": _pick.name, "offset_sec": _music_offset}
+                        self.store.set_feature(f"LAST_MUSIC_TRACK:{job['channel_id']}", _pick.name)
+                    elif _mode == "auto":
+                        _music_info = {"mode": "light-generated (library empty)", "mood": _mood}
                 def _on_seg(done_n, total_n):
                     try:
                         _j = self.store.get_job(job_id)
@@ -680,7 +1080,9 @@ class ProductionPipeline:
                         pass
                 render_mod.render_video(render_scenes, vdir / "render_work", out,
                                         width=target_w, height=target_h, chapters=chapters,
-                                        music=_music_arg, seed_text=topic, mood=_mood,
+                                        music=_music_arg, seed_text=f"{video_id}|{topic}", mood=_mood,
+                                        music_offset=_music_offset,
+                                        light_generated=(_music_arg == "generated-light"),
                                         caption_mode=_cap_mode, caption_style=_cap_style or None,
                                         on_progress=_on_seg)
                 cp = self._ckpt(job, stage="render", rendered_path=str(out),
@@ -692,6 +1094,7 @@ class ProductionPipeline:
                                      {"provider": "ffmpeg-compositor-v2", "encoder": cp.get("encoder"),
                                       "resolution": f"{target_w}x{target_h}"})
 
+            chapters = sanitize_chapters(chapters)
             # 7 qc v2 -----------------------------------------------------
             cp = self._ckpt(job, stage="qc")  # label BEFORE the decode/QC pass
             job = self.store.get_job(job_id)
@@ -705,20 +1108,26 @@ class ProductionPipeline:
             _dur_ok = bool((cp["script"].get("duration_check") or {}).get("ok", True))
             _audio_providers = {str(a.get("provider") or "") for a in tts_assets.values()}
             _mock_present = any("mock" in p.lower() for p in _audio_providers)
-            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and _dur_ok and not _mock_present)
-            cp = self._ckpt(job, stage="qc", qc=qc)
+            _prev_deg = cp.get("degraded_reasons") or []
+            degraded = list(_prev_deg) + [d for d in degraded if d not in _prev_deg]
+            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and _dur_ok and not _mock_present
+                                          and not (payload.get("autopilot") and degraded))
+            cp = self._ckpt(job, stage="qc", qc=qc, degraded_reasons=degraded)
             job = self.store.get_job(job_id)
             stage_timings["render_qc"] = round(_time.time() - _t_start, 1)
 
             # 8 thumbnail studio + metadata -------------------------------
             cp = self._ckpt(job, stage="thumbnail")  # label BEFORE thumbnail/metadata work
             job = self.store.get_job(job_id)
-            title = cp["script"]["topic"]
+            from .research_engine import is_fiction_text as _is_fiction
+            _fiction = _is_fiction(f"{niche} {topic}")
+            title = clean_display_title(cp["script"].get("title") or cp["script"]["topic"], topic)
             stills = [Path(a["image"]) for a in scene_assets]
             from . import render as _rm
-            thumbs = _rm.make_thumbnail_variants(title, stills, vdir / "thumbnails", target_w, target_h) \
+            # YouTube thumbnails: always 1280x720 (<2MB limit) regardless of video res
+            thumbs = _rm.make_thumbnail_variants(title, stills, vdir / "thumbnails", 1280, 720) \
                 if hasattr(_rm, "make_thumbnail_variants") else []
-            thumb = thumbs[0] if thumbs else render_mod.make_thumbnail(title, vdir / "thumbnail.png", target_w, target_h)
+            thumb = thumbs[0] if thumbs else render_mod.make_thumbnail(title, vdir / "thumbnail.png", 1280, 720)
             final_thumb = vdir / "thumbnail.png"
             if thumbs:
                 import shutil as _sh2
@@ -726,16 +1135,22 @@ class ProductionPipeline:
                 thumb = final_thumb
             for th in thumbs:
                 self.store.add_asset(video_id, "thumbnail", str(th), None, {"provider": "thumbnail-studio"})
+            _genre_short = ("dark sci-fi" if "sci-fi" in niche.lower() or "science fiction" in niche.lower()
+                            else "mystery" if "mystery" in niche.lower() else "original")
+            _cand = ([title, f"{title} — Full {_genre_short} Story", f"{title} | {_genre_short.capitalize()}"]
+                     if _fiction else
+                     [title, f"{title}: What Most People Get Wrong",
+                      f"Understanding {title} — The Core Pattern",
+                      f"{title}, Explained Properly"])
+            _cand = list(dict.fromkeys(c for c in _cand if c))
+            _cand.sort(key=score_title_candidate, reverse=True)
             metadata = {
-                "title_options": [f"{title}: What Most People Get Wrong",
-                                  f"Understanding {title} — The Core Pattern",
-                                  f"{title}, Explained Properly"],
-                "description": (f"{title} — a clear, structured breakdown.\n\n"
-                                + "\n".join(f"{c['start_sec']:.0f}s {c['title']}" for c in chapters)
-                                + f"\n\nProduced locally by YoVideo Maker "
-                                  f"(images: {getattr(img_provider,'id','procedural')}, "
-                                  f"voice: {tts_used}). Verify facts via the chapter sources before publishing."),
-                "tags": [w for w in topic.lower().replace("?", "").split() if len(w) > 3][:8],
+                "title_options": _cand,
+                "description": build_description(
+                    display_title=title, niche=niche, chapters=chapters,
+                    first_narration=(cp["script"]["scenes"][0].get("narration", "") if cp["script"].get("scenes") else ""),
+                    fiction=_fiction),
+                "tags": build_tags(title, topic, niche),
                 "chapters": chapters,
                 "idea": cp.get("idea"), "qc": qc,
                 "factcheck": cp["script"].get("factcheck"),
@@ -749,6 +1164,7 @@ class ProductionPipeline:
                 "resolution": f"{target_w}x{target_h}",
                 "stage_timings_sec": stage_timings,
                 "publish_ready": metadata_publish_ready,
+                "degraded_reasons": degraded,
                 "thumbnails": [str(t) for t in thumbs],
                 "note": "publish_ready requires QC v2 pass + no unresolved fact flags + real narration.",
             }
@@ -776,22 +1192,35 @@ class ProductionPipeline:
                 self.store.log_event("production_done", f"Video rendered: {topic}",
                                      actor="autopilot" if payload.get("autopilot") else "manual",
                                      channel_id=job["channel_id"], video_id=video_id, job_id=job_id,
-                                     detail={"publish": publish_out, "qc": qc["verdict"]})
+                                     detail={"publish": publish_out, "qc": qc["verdict"], "degraded_reasons": degraded})
                 if publish_out and publish_out.get("status") in ("uploaded", "simulated"):
                     _notify("YoVideo Maker", f"Video ready: {topic}")
                 elif not metadata_publish_ready:
                     _notify("YoVideo Maker — blocked", f"Video needs attention: {topic}")
             except Exception:
+                logger.exception("completion event/notify failed (video itself is saved)")
+            try:
+                prov.free_heavy_models()
+            except Exception:
                 pass
             return {"status": "done", "video_id": video_id, "path": cp["rendered_path"],
+                    "degraded_reasons": degraded,
                     "qc": qc, "idea": cp.get("idea"), "metadata": metadata, "publish": publish_out}
 
         except InterruptedError:
+            try:
+                prov.free_heavy_models()
+            except Exception:
+                pass
             self.store.update_job(job_id, state="cancelled", error="cancelled by user")
             self.store.log_event("production_cancelled", f"Production cancelled: {topic}",
                                  channel_id=job["channel_id"], video_id=video_id, job_id=job_id)
             raise
         except Exception as e:  # checkpoint preserved; job resumable
+            try:
+                prov.free_heavy_models()
+            except Exception:
+                pass
             self.store.update_job(job_id, state="failed", error=str(e))
             self.store.update_video(video_id, status="failed", metadata={"error": str(e)})
             try:
@@ -801,5 +1230,5 @@ class ProductionPipeline:
                                      detail={"error": str(e)[:300]})
                 _notify2("YoVideo Maker — failed", f"{topic}: {str(e)[:80]}")
             except Exception:
-                pass
+                logger.exception("failure event/notify failed")
             raise

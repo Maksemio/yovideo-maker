@@ -76,6 +76,20 @@ def _run(job_id: str, model_id: str, store) -> None:
         if job_id in _cancelled:
             _upd(store, job_id, status="cancelled", finished_at=time.time())
             return
+        # RAM budget: never benchmark (loads a second heavy model) while a
+        # production job is running — defer until the machine is idle.
+        _waited = 0
+        while store is not None and _waited < 3600:
+            try:
+                if not any(j.get("state") == "running" for j in store.list_jobs(limit=50)):
+                    break
+            except Exception:
+                break
+            time.sleep(20)
+            _waited += 20
+        if job_id in _cancelled:
+            _upd(store, job_id, status="cancelled", finished_at=time.time())
+            return
         _upd(store, job_id, status="benchmarking", downloaded_gb=round(_cache_dir_size(repo), 2))
         import subprocess, sys
         env = dict(os.environ)

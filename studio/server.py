@@ -3,6 +3,7 @@ Run: `studio serve` or `python -m studio.server` (port 8765)."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time as _time
@@ -14,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import hardware as hw
+from . import autopilot as _autopilot_mod
 from .autopilot import start_background
 from .db import Store, default_data_dir
 from .pipeline import ProductionPipeline
@@ -25,10 +27,33 @@ from . import research_engine
 
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
+logger = logging.getLogger("yovideo.server")
 store = Store()
-store.recover_interrupted()
+_n_recovered = store.recover_interrupted()
+if _n_recovered:
+    logger.info("recovered %d interrupted job(s) to queued", _n_recovered)
 pipeline = ProductionPipeline(store, store.data_dir)
 _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
+
+
+def _sync_cycle_schedules(channel_id: str | None, enabled: bool) -> int:
+    """ONE master switch: AUTOPILOT_ENABLED and every channel's cycle schedule
+    always agree. Returns number of schedule rows changed/created."""
+    n = 0
+    channels = [channel_id] if channel_id and store.get_channel(channel_id) else \
+        [c["id"] for c in store.list_channels()]
+    for cid in channels:
+        if not cid:
+            continue
+        existing = next((s for s in store.list_schedules(cid) if s["kind"] == "cycle"), None)
+        if existing:
+            if bool(existing.get("enabled")) != enabled:
+                store.upsert_schedule(cid, "cycle", existing.get("config") or {}, enabled=enabled)
+                n += 1
+        elif enabled:
+            store.upsert_schedule(cid, "cycle", {"interval_days": 2, "hour": 18, "minute": 0}, enabled=True)
+            n += 1
+    return n
 
 
 def _ensure_default_schedules() -> None:
@@ -50,17 +75,18 @@ def _ensure_default_schedules() -> None:
         if "cycle" not in existing:
             store.upsert_schedule(ch["id"], "cycle", {"interval_days": 2, "hour": 18}, enabled=ap_on)
     except Exception:
-        pass
+        logger.exception("_ensure_default_schedules failed")
 
 
 def _auto_install_models() -> None:
     """Background: download this Mac's tier models on first server start after
     install (user never manages installs manually; wizard is preferences-only).
-    Skipped under pytest and when STUDIO_AUTO_INSTALL_MODELS=0."""
+    Skipped under pytest and when STUDIO_AUTO_INSTALL_MODELS=0.
+    Default-schedule creation is NOT coupled to this (it always runs)."""
     import sys as _sys
+    _ensure_default_schedules()
     if os.environ.get("STUDIO_AUTO_INSTALL_MODELS", "1") == "0" or "pytest" in _sys.modules:
         return
-    _ensure_default_schedules()
     try:
         from .downloads import missing_tier_models, start_downloads
         from .tiers import tier_for_ram
@@ -72,7 +98,7 @@ def _auto_install_models() -> None:
                             actor="system")
             start_downloads(missing, store)
     except Exception:
-        pass
+        logger.exception("boot model auto-install failed")
 
 
 threading.Thread(target=_auto_install_models, daemon=True).start()
@@ -134,8 +160,34 @@ class SettingsIn(BaseModel):
 
 @app.get("/api/health")
 def health():
+    _st = dict(_autopilot_mod.SCHEDULER_STATE)
+    _st["thread_alive"] = bool(_autopilot_thread and _autopilot_thread.is_alive())
+    _st["tick_age_sec"] = round(_time.time() - _st["last_tick_at"], 1) if _st["last_tick_at"] else None
     return {"ok": True, "strict_free_mode": store.strict_free_mode,
-            "ffmpeg": _hardware_cached()["ffmpeg_available"]}
+            "ffmpeg": _hardware_cached()["ffmpeg_available"],
+            "scheduler": _st,
+            "autopilot_enabled": store.feature("AUTOPILOT_ENABLED", "0") == "1"}
+
+
+@app.get("/api/service")
+def service_status():
+    """Background-service (launchd) state: schedules only fire while the
+    server lives, so the UI must say honestly whether the always-on
+    service is installed."""
+    import subprocess as _sp
+    label = "com.yovideo.studio"
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+    loaded = running = False
+    if os.name == "posix" and _sp.run(["which", "launchctl"], capture_output=True).returncode == 0:
+        r = _sp.run(["launchctl", "list"], capture_output=True, text=True, timeout=10)
+        loaded = label in (r.stdout or "")
+        if loaded:
+            r2 = _sp.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                         capture_output=True, text=True, timeout=10)
+            running = "state = running" in (r2.stdout or "")
+    return {"platform": os.name, "label": label, "plist_installed": plist.exists(),
+            "launchd_loaded": loaded, "running": running,
+            "install_hint": "./service.sh install"}
 
 
 _HW_CACHE: dict = {"at": 0.0, "data": None}
@@ -243,7 +295,8 @@ def _run_job(job_id: str):
     try:
         pipeline.run(job_id)
     except Exception:
-        pass  # state/error persisted on the job row
+        # state/error persisted on the job row by the pipeline; log loudly too
+        logger.exception("job %s failed", job_id)
 
 
 def _dispatch_queued():
@@ -381,7 +434,18 @@ def features():
 def set_feature(body: FeatureIn, request: Request):
     _check_token(request)
     store.set_feature(body.key, body.value)
-    return {"ok": True, "key": body.key, "value": body.value}
+    synced = 0
+    if body.key == "AUTOPILOT_ENABLED":
+        # ONE master switch: the cycle schedules follow it (creating a default
+        # cycle schedule on first ON), so UI state can never lie.
+        try:
+            synced = _sync_cycle_schedules(None, body.value == "1")
+            store.log_event("autopilot_toggle",
+                            f"Autopilot {'ON' if body.value == '1' else 'OFF'} (master switch; {synced} cycle schedule(s) synced)",
+                            actor="user")
+        except Exception:
+            logger.exception("autopilot master-switch sync failed")
+    return {"ok": True, "key": body.key, "value": body.value, "schedules_synced": synced}
 
 
 class ChannelPatch(BaseModel):
@@ -544,6 +608,8 @@ class ScheduleIn(BaseModel):
 @app.get("/api/schedules")
 def schedules(channel_id: str | None = None):
     from .autopilot import next_run_at as _nra, CYCLE_INFO
+    if channel_id and not store.get_channel(channel_id):
+        channel_id = store.ensure_default_channel()["id"]  # stale id -> real channel (reads match writes)
     out = []
     for s in store.list_schedules(channel_id):
         nxt = _nra(s.get("config") or {}, s.get("last_run_at")) if s.get("enabled") else None
@@ -604,7 +670,20 @@ def upsert_schedule(body: ScheduleIn, request: Request):
     # Symmetric with reads: invalid/stale channel ids resolve to the default
     # channel instead of silently writing orphan rows nobody can read back.
     ch = (store.get_channel(body.channel_id) if body.channel_id else None) or store.ensure_default_channel()
-    row = store.upsert_schedule(ch["id"], body.kind, body.config, body.enabled)
+    _sched_keys = ("interval_days", "interval_hours", "hour", "minute", "mode", "weekday", "weekdays")
+    _prev = next((x for x in store.list_schedules(ch["id"]) if x["kind"] == body.kind), None)
+    _changed = _prev is None or any((_prev.get("config") or {}).get(k) != (body.config or {}).get(k)
+                                    for k in _sched_keys)
+    row = store.upsert_schedule(ch["id"], body.kind, body.config, body.enabled,
+                                reset_run=bool(_changed and _prev))
+    if body.kind == "cycle":
+        # Enabling the cycle card turns the master switch ON too (and vice
+        # versa) — the two can never disagree again.
+        try:
+            store.set_feature("AUTOPILOT_ENABLED", "1" if body.enabled else "0")
+            _sync_cycle_schedules(ch["id"], bool(body.enabled))
+        except Exception:
+            logger.exception("cycle/master switch sync failed")
     if row:
         row["channel_id"] = ch["id"]  # effective channel, so the UI can self-heal
     return row
@@ -624,7 +703,7 @@ def autopilot_tick(body: TickIn | None = None, request: Request = None):  # type
         try:
             Autopilot(store).tick(lambda jid: pipeline.run(jid), force=force)
         except Exception:
-            pass
+            logger.exception("manual autopilot tick failed")
 
     threading.Thread(target=_run, daemon=True).start()
     return {"started": True, "force": force,
@@ -636,6 +715,10 @@ def autopilot_tick(body: TickIn | None = None, request: Request = None):  # type
 def emergency_stop(request: Request):
     _check_token(request)
     store.set_feature("AUTOPILOT_ENABLED", "0")
+    try:
+        _sync_cycle_schedules(None, False)
+    except Exception:
+        logger.exception("emergency-stop schedule sync failed")
     cancelled = 0
     for j in store.list_jobs(limit=200):
         if j["state"] == "running":
@@ -811,6 +894,23 @@ def yt_callback(code: str = ""):
     except Exception as e:
         return HTMLResponse(f"<h2>Connection failed</h2><p>{e}</p><p>Close this tab and try again from Settings.</p>")
     return HTMLResponse("<h2>Connected without refresh token</h2><p>Please revoke and reconnect once more.</p>")
+
+
+@app.post("/api/publish/{video_id}/thumbnail-retry")
+def thumbnail_retry(video_id: str, request: Request):
+    """Re-push the custom thumbnail to an already-uploaded video (e.g. after
+    channel phone-verification). Publish dedup otherwise blocks retries."""
+    _check_token(request)
+    from .publishing import upload_custom_thumbnail
+    v = store.get_video(video_id)
+    if not v:
+        raise HTTPException(404, "video not found")
+    rec = next((r for r in store.list_publish_records(video_id)
+                if r["status"] == "uploaded" and r.get("external_id")), None)
+    if not rec:
+        raise HTTPException(409, "no uploaded YouTube video to attach a thumbnail to")
+    result = upload_custom_thumbnail(store, v, rec["external_id"])
+    return {"video_id": video_id, "external_id": rec["external_id"], "thumbnail": result}
 
 
 @app.post("/api/youtube/disconnect")

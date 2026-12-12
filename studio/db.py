@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS competitor_videos (
     first_seen REAL NOT NULL, last_seen REAL NOT NULL,
     UNIQUE(competitor_id, external_id)
 );
+CREATE TABLE IF NOT EXISTS competitor_snapshots (
+    id TEXT PRIMARY KEY, competitor_video_id TEXT NOT NULL REFERENCES competitor_videos(id),
+    views INTEGER DEFAULT 0, likes INTEGER DEFAULT 0, comments INTEGER DEFAULT 0,
+    observed_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS research_reports (
     id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, topic TEXT NOT NULL,
     tier TEXT NOT NULL, report TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL
@@ -393,14 +398,51 @@ class Store:
             rows = self.conn.execute("SELECT * FROM competitors ORDER BY created_at").fetchall()
         return [dict(r) for r in rows]
 
+    _METRIC_KEYS = ("views", "likes", "comments", "duration_sec", "tags", "ctr_percent")
+
     def upsert_competitor_video(self, competitor_id: str, external_id: str, title: str = "", url: str = "", published_at: str = "", raw: dict | None = None) -> None:
+        """Merge-not-clobber: an RSS poll (title-only raw) must never erase
+        API/CSV metrics already stored for this video."""
         now = time.time()
+        new_raw = dict(raw or {})
+        existing = self.conn.execute(
+            "SELECT raw FROM competitor_videos WHERE competitor_id=? AND external_id=?",
+            (competitor_id, external_id)).fetchone()
+        if existing:
+            try:
+                old_raw = json.loads(existing[0] or "{}")
+            except Exception:
+                old_raw = {}
+            for k in self._METRIC_KEYS:
+                if k not in new_raw and old_raw.get(k) is not None:
+                    new_raw[k] = old_raw[k]
         self.conn.execute(
             "INSERT INTO competitor_videos(id,competitor_id,external_id,title,url,published_at,raw,first_seen,last_seen) "
             "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(competitor_id,external_id) DO UPDATE SET "
             "title=excluded.title, url=excluded.url, published_at=excluded.published_at, raw=excluded.raw, last_seen=excluded.last_seen",
-            (uuid.uuid4().hex[:16], competitor_id, external_id, title, url, published_at, json.dumps(raw or {}), now, now))
+            (uuid.uuid4().hex[:16], competitor_id, external_id, title, url, published_at, json.dumps(new_raw), now, now))
         self.conn.commit()
+
+    def add_competitor_snapshot(self, competitor_id: str, external_id: str, views: int, likes: int = 0, comments: int = 0) -> None:
+        row = self.conn.execute("SELECT id FROM competitor_videos WHERE competitor_id=? AND external_id=?",
+                                (competitor_id, external_id)).fetchone()
+        if not row:
+            return
+        self.conn.execute(
+            "INSERT INTO competitor_snapshots(id,competitor_video_id,views,likes,comments,observed_at) VALUES(?,?,?,?,?,?)",
+            (uuid.uuid4().hex[:16], row[0], int(views or 0), int(likes or 0), int(comments or 0), time.time()))
+        self.conn.commit()
+
+    def competitor_video_velocity(self, competitor_video_row_id: str) -> float | None:
+        """Views/day growth between first and last observation (None if <2 obs)."""
+        rows = self.conn.execute(
+            "SELECT views,observed_at FROM competitor_snapshots WHERE competitor_video_id=? ORDER BY observed_at",
+            (competitor_video_row_id,)).fetchall()
+        if len(rows) < 2:
+            return None
+        (v0, t0), (v1, t1) = rows[0], rows[-1]
+        days = (t1 - t0) / 86400.0
+        return (v1 - v0) / days if days > 0.05 else None
 
     def list_competitor_videos(self, channel_id: str | None = None, limit: int = 200) -> list[dict]:
         if channel_id:
@@ -464,11 +506,19 @@ class Store:
         self.conn.commit()
 
     # -- schedules ---------------------------------------------------------
-    def upsert_schedule(self, channel_id: str, kind: str, config: dict, enabled: bool = True) -> dict:
+    def upsert_schedule(self, channel_id: str, kind: str, config: dict, enabled: bool = True,
+                        reset_run: bool = False) -> dict:
         row = self.conn.execute("SELECT id FROM schedules WHERE channel_id=? AND kind=?", (channel_id, kind)).fetchone()
         if row:
-            self.conn.execute("UPDATE schedules SET config=?, enabled=? WHERE id=?",
-                              (json.dumps(config), 1 if enabled else 0, row["id"]))
+            if reset_run:
+                # User edited the schedule: forget the old last_run_at so the
+                # NEW time applies immediately (previously a stale timestamp
+                # kept it "not due" for a full old interval).
+                self.conn.execute("UPDATE schedules SET config=?, enabled=?, last_run_at=NULL WHERE id=?",
+                                  (json.dumps(config), 1 if enabled else 0, row["id"]))
+            else:
+                self.conn.execute("UPDATE schedules SET config=?, enabled=? WHERE id=?",
+                                  (json.dumps(config), 1 if enabled else 0, row["id"]))
             sid = row["id"]
         else:
             sid = uuid.uuid4().hex[:16]

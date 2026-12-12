@@ -1,16 +1,25 @@
 """Autopilot scheduler + learning loop (WS5).
 
-Tick-based and idempotent: each schedule kind has a last_run_at; cycles are
-claimed by touching the row BEFORE work starts, so sleep/restart can never
-duplicate a production run. Assisted-by-default: AUTOPILOT_ENABLED gates
-production; AUTO_UPLOAD/VISIBILITY (publishing.py) gate publication.
+Tick-based and idempotent: each schedule kind has a last_run_at, stamped only
+AFTER a recorded attempt (a crashed cycle retries next tick, never silently
+waits a full interval). A cycle always attempts a video (guaranteed-attempt
+fallback topics), and every failure is logged — never swallowed.
+AUTOPILOT_ENABLED (master switch) and the per-schedule enabled flag are kept
+in sync by the API/storage layer (see server.py set_feature/upsert_schedule).
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
 from . import research_engine
+
+logger = logging.getLogger("yovideo.autopilot")
+
+# Scheduler heartbeat, surfaced via /api/health + /api/autopilot/status so a
+# dead/stuck scheduler is VISIBLE instead of silently doing nothing.
+SCHEDULER_STATE: dict = {"last_tick_at": 0.0, "last_error": "", "ticks": 0, "note": "", "thread_alive": False}
 
 
 def is_due(last_run_at: float | None, interval_hours: float, now: float | None = None) -> bool:
@@ -165,12 +174,36 @@ class Autopilot:
         self.store = store
 
     # ------------------------------------------------------------- cycles -
+    def _channel_profile(self, channel_id: str) -> dict:
+        try:
+            raw = self.store.feature(f"CHANNEL_PROFILE:{channel_id}", "")
+            return research_engine.json.loads(raw) if raw else {}
+        except Exception:
+            return {}
+
     def research_cycle(self, channel_id: str) -> dict:
-        """Poll every competitor RSS feed; refresh topic clusters; auto-create
-        ideas from clusters so the queue can't silently starve."""
+        """Discover competitors (weekly) + poll RSS + refresh API stats;
+        auto-create ideas from evidence-ranked seeds."""
         results = []
+        # Weekly auto-discovery (quota-guarded inside): zero competitors is
+        # no longer a permanent blind spot.
+        try:
+            _ch0 = self.store.get_channel(channel_id) or {}
+            _last_disc = float(self.store.feature(f"LAST_DISCOVERY:{channel_id}", "0") or 0)
+            if time.time() - _last_disc > 6 * 86400:
+                _added = research_engine.discover_competitors(self.store, channel_id, _ch0.get("niche", ""))
+                self.store.set_feature(f"LAST_DISCOVERY:{channel_id}", str(time.time()))
+                if _added:
+                    results.append({"discovered": len(_added)})
+        except Exception as e:
+            logger.warning("competitor discovery failed: %s", e)
         for comp in self.store.list_competitors(channel_id):
             results.append(research_engine.poll_competitor_rss(self.store, comp))
+        # API-tier stats refresh: real views/likes -> velocity & breakouts
+        try:
+            research_engine.refresh_competitor_stats(self.store, channel_id)
+        except Exception as e:
+            logger.warning("competitor stats refresh failed: %s", e)
         created = 0
         try:
             vids = self.store.list_competitor_videos(channel_id)
@@ -180,32 +213,80 @@ class Autopilot:
             try:
                 own_rows = research_engine.analyze_performance(
                     self.store.list_videos(limit=200), self.store.list_snapshots())["videos"]
-            except Exception:
+            except Exception as e:
+                logger.warning("analyze_performance failed: %s", e)
                 own_rows = []
-            # phrase-based topics (preserve real competitor topics) + cluster fallback, deduped
-            phrases = research_engine.topic_phrases(vids, top_n=3)
-            seeds = [f"The mystery of {p['phrase']}" for p in phrases]
+            # Evidence-ranked seeds: competitor BREAKOUTS (views/day vs their
+            # channel median) outrank raw phrase frequency.
+            _vel = research_engine.competitor_velocity(vids) if vids else {"breakouts": []}
+            _breakout_titles = [b.get("title", "") for b in (_vel.get("breakouts") or [])]
+            phrases = research_engine.topic_phrases(vids, top_n=6)
+            _phrase_words = lambda ph: set(ph.lower().split())
+            # Niche-relevance gate: a discovered channel in another language/
+            # genre must not poison seeds ("movie kannada" for a sci-fi channel)
+            _niche_words = research_engine._content_words(ch.get("niche", ""))
+            def _relevant(text):
+                return len(_phrase_words(text) & _niche_words) >= 1
+            phrases = [p for p in phrases if _relevant(p["phrase"])]
+            phrases.sort(key=lambda p: -max([b.get("multiple", 0) for b in (_vel.get("breakouts") or [])
+                                             if _phrase_words(p["phrase"]) & research_engine._content_words(b.get("title", ""))] or [0]))
+            seeds = [f"The mystery of {p['phrase']}" for p in phrases[:3]]
+            _bo_relevant = [t for t in _breakout_titles if len(_phrase_words(t) & _niche_words) >= 2]
+            if _bo_relevant and research_engine.is_fiction_text(ch.get("niche", "")):
+                _bo_seed = f"The mystery of {_bo_relevant[0]}" if len(_bo_relevant[0]) < 90 else None
+                if _bo_seed and _bo_seed not in seeds:
+                    seeds.insert(0, _bo_seed)
             if not seeds:
                 seeds = [f"How {c['term']} works explained for beginners"
                          for c in research_engine.topic_clusters(vids, top_n=3)]
             existing_topics = {i.get("topic", "") for i in self.store.list_ideas(channel_id)}
             existing_topics |= {(v.get("topic") or "") for v in self.store.list_videos(limit=200)}
+            scored: list[tuple] = []  # (topic, report) for NEW topics below the 55 bar
             for topic in seeds:
                 if topic in existing_topics:
                     continue  # already queued/produced — never duplicate
-                rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, own_rows, 10.0)
+                rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, own_rows, 10.0, profile=self._channel_profile(channel_id))
                 self.store.add_research_report(channel_id, topic, "rss-import", rep)
                 if rep["score"] >= 55:
                     self.store.add_idea(channel_id, topic, rep["score"], rep)
                     created += 1
+                else:
+                    scored.append((topic, rep))
+            fallback = None
             if created == 0:
-                self.store.log_event("research_starvation",
-                                     "Research cycle produced no qualifying ideas (queue may starve)",
+                # GUARANTEED ATTEMPT: a cycle must never silently produce
+                # nothing. Fall back to the best below-bar candidate (or a
+                # niche-derived topic when there is no competitor data at
+                # all) — clearly labelled, scored honestly.
+                if scored:
+                    topic, rep = max(scored, key=lambda t: t[1].get("score") or 0)
+                else:
+                    # Niche-native topic: an original story title for fiction
+                    # channels (never meta-text like "Deep dive: <niche dump>").
+                    _story = research_engine.niche_story_topic(
+                        ch.get("niche", ""), existing_topics, attempt=len(existing_topics))
+                    topic = _story["title"]
+                    if topic in existing_topics:
+                        topic = topic + " — a new angle"
+                    rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, own_rows, 10.0, profile=self._channel_profile(channel_id))
+                    rep = {**rep, "premise": _story.get("premise", ""), "fiction": _story.get("fiction", False)}
+                    self.store.add_research_report(channel_id, topic, "rss-import", rep)
+                rep = {**rep, "fallback": True,
+                       "note": "Below the 55 quality bar (or no competitor data) — queued anyway so the cycle always attempts a video. Score kept honest in the report."}
+                self.store.add_idea(channel_id, topic, rep.get("score", 0), rep)
+                created += 1
+                fallback = topic
+                self.store.log_event("research_fallback",
+                                     f"Research fallback idea queued (best available, score {rep.get('score')}): {topic}",
                                      channel_id=channel_id, actor="autopilot")
+            return {"cycle": "research", "competitors": len(results),
+                    "ok": sum(1 for r in results if r.get("ok")), "ideas_created": created,
+                    "fallback_idea": fallback, "results": results}
         except Exception as e:
+            logger.exception("research cycle crashed")
             self.store.log_event("research_error", f"Research cycle error: {e}", channel_id=channel_id, actor="autopilot")
-        return {"cycle": "research", "competitors": len(results),
-                "ok": sum(1 for r in results if r.get("ok")), "ideas_created": created, "results": results}
+            return {"cycle": "research", "competitors": len(results),
+                    "ok": sum(1 for r in results if r.get("ok")), "ideas_created": created, "error": str(e), "results": results}
 
     def snapshot_cycle(self, channel_id: str) -> dict:
         """Create due checkpoints (24h/7d/14d/30d) per published video.
@@ -228,7 +309,16 @@ class Autopilot:
                 if ext_ids:
                     by_ext = _yt.fetch_video_stats(list(ext_ids.keys()))
                     api_stats = {ext_ids[e]: s for e, s in by_ext.items() if e in ext_ids}
-        except Exception:
+                    # CTR/retention per video (what packaging actually learns from)
+                    for _ext, _vid in ext_ids.items():
+                        try:
+                            _an = _yt.fetch_own_video_analytics(_ext)
+                            if _an:
+                                api_stats[_vid] = {**(api_stats.get(_vid) or {}), **_an}
+                        except Exception:
+                            pass
+        except Exception as e:
+            logger.warning("YouTube stats fetch failed (local placeholders will be used): %s", e)
             api_stats = {}
         for v in self.store.list_videos(limit=500):
             if v.get("channel_id") not in (None, channel_id):
@@ -253,47 +343,97 @@ class Autopilot:
                                                  "note": "no external metrics source connected/imported for this checkpoint"},
                                             source="autopilot-local")
                     created += 1
+        # Distill learned ChannelProfile for future scoring decisions
+        try:
+            _prof = research_engine.compute_channel_profile(
+                self.store.list_videos(limit=200), self.store.list_snapshots())
+            if _prof.get("videos_analyzed"):
+                self.store.set_feature(f"CHANNEL_PROFILE:{channel_id}", research_engine.json.dumps(_prof))
+        except Exception as e:
+            logger.warning("channel profile computation failed: %s", e)
         return {"cycle": "snapshots", "created": created}
 
     def production_cycle(self, channel_id: str, pipeline_run) -> dict:
-        """Pick the best queued idea (score>=55) or the configured fallback
-        topics, produce it, then publish/export per toggles."""
+        """Pick the best queued idea, produce it, then publish/export per toggles.
+        GUARANTEED ATTEMPT: if nothing scores >=55, the best available idea is
+        still attempted (labelled fallback) — a cycle never silently no-ops."""
+        _ch0 = self.store.get_channel(channel_id) or {}
+        _brand0 = _ch0.get("brand_json") if isinstance(_ch0.get("brand_json"), dict) else {}
+        _target_min = float(_brand0.get("autopilot_target_minutes") or 10.0)
+        _beat_words = int(_brand0.get("autopilot_beat_words") or 34)
         ideas = [i for i in self.store.list_ideas(channel_id) if i.get("status") == "queued"]
         ideas.sort(key=lambda i: -(i.get("score") or 0))
-        if not ideas:
-            try:
-                self.store.log_event("idea_starvation", "No queued ideas — run Research or add ideas manually",
-                                     channel_id=channel_id, actor="autopilot")
-            except Exception:
-                pass
         from .publishing import publish_video
+        _fallback = False
+        if pipeline_run is None:
+            return {"cycle": "production", "skipped": "no pipeline runner"}
+        if not ideas:
+            # Last-resort topic so the cycle always tries: best competitor
+            # phrase if we have any research data, else the channel niche.
+            try:
+                _vids = self.store.list_competitor_videos(channel_id)
+                _phr = research_engine.topic_phrases(_vids, top_n=1)
+            except Exception as e:
+                logger.warning("fallback topic lookup failed: %s", e)
+                _phr = []
+            if _phr:
+                _topic = f"The mystery of {_phr[0]['phrase']}"
+                _premise = ""
+            else:
+                _story = research_engine.niche_story_topic(
+                    _ch0.get("niche", ""),
+                    {i.get("topic", "") for i in self.store.list_ideas(channel_id)},
+                    attempt=len(ideas))
+                _topic = _story["title"]
+                _premise = _story.get("premise", "")
+            idea = {"id": None, "topic": _topic, "score": 0,
+                    "report": {"fallback": True, "premise": _premise}}
+            self.store.add_idea(channel_id, _topic, 0, {"fallback": True, "premise": _premise,
+                                                        "note": "last-resort topic: queue was empty"})
+            _fallback = True
+            ideas = [idea]
+            # re-fetch to get the persisted id
+            _persisted = [i for i in self.store.list_ideas(channel_id)
+                          if i.get("topic") == _topic and i.get("status") == "queued"]
+            if _persisted:
+                ideas = [_persisted[0]]
         for idea in ideas:
             if (idea.get("score") or 0) < 55:
-                continue
+                _fallback = True  # best available below the bar — attempt anyway
             _ch = self.store.get_channel(channel_id) or {}
             job = self.store.create_job(channel_id, "produce_video", {
-                "topic": idea["topic"], "niche": _ch.get("niche") or "", "target_minutes": 10.0,
-                "force": False, "autopilot": True, "deep_score": idea.get("score"),
+                "topic": idea["topic"], "niche": _ch.get("niche") or "", "target_minutes": _target_min,
+                "beat_words": _beat_words,
+                # fallback attempts bypass ONLY the weak-idea/niche gates
+                # (guaranteed attempt); every other honesty gate still applies.
+                "force": False, "force_gates": bool(_fallback), "fallback_attempt": bool(_fallback),
+                "autopilot": True, "deep_score": idea.get("score"),
                 "research_context": idea.get("report") or {}},
                 idempotency_key=f"autopilot-{idea['id']}")
             self.store.update_idea_status(idea["id"], "producing")
             try:
                 result = pipeline_run(job["id"])
             except Exception as e:
-                # retry next cycle (schedule was already claimed, so no hot loop);
-                # idea returns to queued instead of stranding in "producing".
+                # retry next cycle; idea returns to queued instead of stranding.
+                # (last_run_at is only stamped on recorded attempts now, and the
+                # outcome below explains the failure — no silent interval skip.)
+                logger.exception("production pipeline crashed for idea %s", idea.get("id"))
                 self.store.update_idea_status(idea["id"], "queued")
                 return {"cycle": "production", "idea_id": idea["id"], "job_id": job["id"],
-                        "result_status": "error", "error": str(e)[:300]}
+                        "result_status": "error", "fallback": _fallback, "error": str(e)[:300]}
             self.store.update_idea_status(idea["id"], "produced" if result.get("status") == "done" else "failed")
             pub = None
             if result.get("status") == "done" and result.get("video_id"):
                 v = self.store.get_video(result["video_id"])
                 if v:
-                    pub = publish_video(self.store, v)
+                    try:
+                        pub = publish_video(self.store, v)
+                    except Exception as e:
+                        logger.exception("publish failed after render")
+                        pub = {"status": "publish_error", "error": str(e)[:300]}
             return {"cycle": "production", "idea_id": idea["id"], "job_id": job["id"],
-                    "result_status": result.get("status"), "publish": pub}
-        return {"cycle": "production", "skipped": "no queued idea >= 55 (quality over frequency) — see Activity for starvation alerts"}
+                    "result_status": result.get("status"), "fallback": _fallback, "publish": pub}
+        return {"cycle": "production", "skipped": "no queued idea (unexpected — fallback should have queued one)"}
 
     # -------------------------------------------------------------- tick --
     def run_one(self, sched: dict, channel_id: str, pipeline_run=None) -> dict:
@@ -329,9 +469,13 @@ class Autopilot:
         now = time.time()
         schedules = []
         next_prod = None
-        for s in self.store.list_schedules(channel_id):
+        _all_scheds = self.store.list_schedules(channel_id)
+        _has_cycle = any(x["kind"] == "cycle" and x.get("enabled") for x in _all_scheds)
+        for s in _all_scheds:
             cfg = s.get("config") or {}
             nxt = next_run_at(cfg, s.get("last_run_at"), now) if s.get("enabled") else None
+            if _has_cycle and s["kind"] != "cycle":
+                nxt = None  # superseded legacy schedules don't drive the countdown
             if s["kind"] in ("production", "cycle") and nxt:
                 if next_prod is None or nxt < next_prod:
                     next_prod = nxt
@@ -351,10 +495,14 @@ class Autopilot:
                 "insights": analysis["insights"][:3],
                 "videos_tracked": len(analysis["videos"]),
             }
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("learning analysis failed: %s", e)
         exps = self.store.list_experiments(channel_id)
-        return {"enabled": self.store.feature("AUTOPILOT_ENABLED", "0") == "1",
+        _global_on = self.store.feature("AUTOPILOT_ENABLED", "0") == "1"
+        _cycle_on = any(s["kind"] == "cycle" and s.get("enabled") for s in schedules)
+        return {"enabled": _global_on and _cycle_on,
+                "global_enabled": _global_on, "cycle_enabled": _cycle_on,
+                "scheduler": dict(SCHEDULER_STATE),
                 "schedules": schedules,
                 "next_production_at": next_prod,
                 "queue": {"ideas_queued": len(ideas),
@@ -363,12 +511,15 @@ class Autopilot:
                 "experiments_decided": sum(1 for e in exps if e.get("decision"))}
 
     def tick(self, pipeline_run=None, force: bool = False) -> dict:
-        """Run due cycles — or, with force=True (the 'Do all steps now' button),
+        """Run due cycles — or, with force=True (the 'Do it now' button),
         EVERY enabled cycle regardless of schedule, in research→production→review
         order so freshly researched ideas can be produced immediately.
         Lock-guarded: a second concurrent tick returns {busy} instead of
         double-running productions."""
+        SCHEDULER_STATE["last_tick_at"] = round(time.time(), 1)
+        SCHEDULER_STATE["ticks"] += 1
         if not self._tick_lock.acquire(blocking=False):
+            SCHEDULER_STATE["note"] = "busy: a cycle is already running"
             return {"busy": True, "note": "cycles already running — watch the cards update"}
         try:
             return self._tick_locked(pipeline_run, force)
@@ -378,7 +529,9 @@ class Autopilot:
     def _tick_locked(self, pipeline_run=None, force: bool = False) -> dict:
         out = {}
         if self.store.feature("AUTOPILOT_ENABLED", "0") != "1" and not force:
+            SCHEDULER_STATE["note"] = "autopilot OFF (master switch) — schedules will not fire"
             return {"autopilot": "disabled"}
+        SCHEDULER_STATE["note"] = ""
         if self.store.feature("AUTOPILOT_ENABLED", "0") != "1" and force:
             # explicit user command overrides the enabled flag for this run only
             out["_note"] = "autopilot is OFF — running once because you pressed Do all steps now"
@@ -397,12 +550,18 @@ class Autopilot:
                 cfg = sched.get("config") or {}
                 if not force and not schedule_due(cfg, sched.get("last_run_at"), now):
                     continue
-                self.store.touch_schedule(sched["id"])  # claim BEFORE work (idempotent)
+                # Claim AFTER a recorded attempt (previously claimed BEFORE
+                # work: a crash still advanced the clock a full interval and
+                # the failure vanished). On exception last_run_at stays put,
+                # so the next tick retries instead of waiting days.
                 try:
                     result = self.run_one(sched, ch["id"], pipeline_run)
                     out[f"{kind}:{ch['id']}"] = result
                     outcome = self._friendly_outcome(kind, result)
+                    self.store.touch_schedule(sched["id"])
                 except Exception as e:
+                    logger.exception("cycle %s crashed", kind)
+                    SCHEDULER_STATE["last_error"] = f"{kind}: {e}"[:200]
                     out[f"{kind}:{ch['id']}"] = {"error": str(e)}
                     outcome = f"error: {e}"[:300]
                 # persist outcome for the UI (last outcome per schedule)
@@ -410,12 +569,12 @@ class Autopilot:
                     cfg2 = {**cfg, "_last_outcome": outcome, "_last_at": round(now, 1)}
                     self.store.upsert_schedule(ch["id"], kind, cfg2, enabled=bool(sched.get("enabled")))
                 except Exception:
-                    pass
+                    logger.exception("failed to persist cycle outcome for %s", kind)
                 try:
                     self.store.log_event(f"cycle_{kind}", f"{kind}: {outcome}",
-                                         channel_id=ch["id"], actor="autopilot" if not force else "user")
+                                          channel_id=ch["id"], actor="autopilot" if not force else "user")
                 except Exception:
-                    pass
+                    logger.exception("failed to log cycle event for %s", kind)
         return out
 
     @staticmethod
@@ -427,24 +586,46 @@ class Autopilot:
             r = result.get("research") or {}
             p = result.get("production") or {}
             s = result.get("snapshots") or {}
-            if r.get("ideas_created") is not None:
-                parts.append(f"studied {r.get('competitors', 0)} competitor(s), {r.get('ideas_created', 0)} new idea(s)")
-            if p.get("skipped"):
-                parts.append("no video to make yet (no idea scored high enough)")
+            if r.get("error"):
+                parts.append(f"research error: {str(r['error'])[:80]}")
+            elif r.get("ideas_created") is not None:
+                _fb = f" (fallback: {r['fallback_idea']})" if r.get("fallback_idea") else ""
+                parts.append(f"studied {r.get('competitors', 0)} competitor(s), {r.get('ideas_created', 0)} new idea(s){_fb}")
+            if p.get("error"):
+                parts.append(f"production error: {str(p['error'])[:80]}")
+            elif p.get("skipped"):
+                parts.append(f"no video made ({p['skipped']})")
             elif p.get("result_status") == "done":
-                parts.append("video made ✓")
-            if s.get("created") is not None:
+                _pub = (p.get("publish") or {}).get("status", "")
+                _fb = " [fallback topic]" if p.get("fallback") else ""
+                parts.append(f"video made ✓{_fb}" + (f", publish: {_pub}" if _pub else ""))
+            elif p.get("result_status"):
+                _pub = (p.get("publish") or {}).get("status", "")
+                parts.append(f"production ended: {p['result_status']}" + (f", publish: {_pub}" if _pub else ""))
+            if s.get("error"):
+                parts.append(f"review error: {str(s['error'])[:80]}")
+            elif s.get("created") is not None:
                 parts.append(f"reviewed results ({s.get('created', 0)} checkpoints)")
             return "; ".join(parts)[:300] or str(result)[:200]
         if kind == "research":
+            if result.get("error"):
+                return f"research error: {str(result['error'])[:150]}"
             return (f"studied {result.get('competitors', 0)} competitor(s), "
-                    f"created {result.get('ideas_created', 0)} new idea(s)")
+                    f"created {result.get('ideas_created', 0)} new idea(s)"
+                    + (f" (fallback queued)" if result.get("fallback_idea") else ""))
         if kind == "production":
+            if result.get("error"):
+                return f"production error: {str(result['error'])[:150]}"
             if result.get("skipped"):
                 return f"nothing to make yet — {result['skipped']}"
             pub = (result.get("publish") or {}).get("status", "")
-            return f"video made (job {result.get('job_id','')[:6]}), publish: {pub or '—'}"
+            _fb = " [fallback topic]" if result.get("fallback") else ""
+            return f"video made (job {result.get('job_id','')[:6]}){_fb}, publish: {pub or '—'}" \
+                if result.get("result_status") == "done" else \
+                f"production ended: {result.get('result_status')}, publish: {pub or '—'}"
         if kind == "snapshots":
+            if result.get("error"):
+                return f"review error: {str(result['error'])[:150]}"
             return f"reviewed results, {result.get('created', 0)} new checkpoint(s)"
         return str(result)[:200]
 
@@ -455,9 +636,11 @@ def start_background(store, pipeline_run, interval_sec: float = 60.0) -> threadi
         while True:
             try:
                 ap.tick(pipeline_run)
-            except Exception:
-                pass
+            except Exception as e:
+                SCHEDULER_STATE["last_error"] = str(e)[:200]
+                logger.exception("scheduler tick crashed (will retry next minute)")
             time.sleep(interval_sec)
+    SCHEDULER_STATE["thread_alive"] = True
     t = threading.Thread(target=loop, daemon=True, name="autopilot-scheduler")
     t.start()
     return t

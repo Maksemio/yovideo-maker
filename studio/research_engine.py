@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -189,7 +190,7 @@ def competitor_velocity(videos: list[dict]) -> dict:
         vals = sorted(x for x in (vpd(v) for v in vs) if x is not None)
         if not vals:
             continue
-        med = vals[len(vals) // 2]
+        med = vals[(len(vals) - 1) // 2]  # lower median: breakouts detectable with few videos/channel
         medians[cid] = round(med, 1)
         for v in vs:
             x = vpd(v)
@@ -211,6 +212,106 @@ def _content_words(text: str) -> set[str]:
     return {w for w in _words(text) if len(w) > 2 and w not in _GENERIC}
 
 
+FICTION_KEYWORDS = ("fiction", "story", "stories", "horror", "novel", "tale",
+                    "sci-fi", "science fiction", "mystery", "comic", "fable")
+
+
+def is_fiction_text(text: str) -> bool:
+    t = (text or "").lower()
+    return any(k in t for k in FICTION_KEYWORDS)
+
+
+# motif banks keyed by niche keywords: (trigger words, subjects, places, moods)
+_STORY_MOTIFS = [
+    (("signal", "transmission", "broadcast", "static"),
+     ["Whispering Signal", "Impossible Transmission", "Signal in the Static", "Last Broadcast"],
+     ["Europa", "Deep Space", "the Kuiper Belt", "a Dead Zone of Space"]),
+    (("spacecraft", "ship", "station", "vessel"),
+     ["Abandoned Spacecraft", "Silent Station", "Derelict Ship", "Lost Colony Ship"],
+     ["Proxima Centauri", "the Outer Rim", "an Uncharted System", "the Void"]),
+    (("alien", "first contact", "civilization", "extraterrestrial"),
+     ["First Contact", "The Unseen Arrival", "Visitors", "The Other Side"],
+     ["a Forbidden Planet", "an Unknown Civilization", "the Far Shore"]),
+    (("planet", "europa", "exoplanet", "world", "colony"),
+     ["Forbidden Planet", "The Colony World", "Planet of Echoes"],
+     ["Europa", "Kepler-442b", "an Unexplored Planet"]),
+    (("artificial intelligence", " ai ", "machine", "android"),
+     ["The Ship's AI", "The Machine That Dreamed", "Sentient Machine"],
+     ["a Generation Ship", "the Mainframe Deep"]),
+    (("time", "loop", "paradox"),
+     ["The Time Loop", "Echoes of Tomorrow", "The Paradox Signal"],
+     ["a Station Outside Time", "the Same Day, Again"]),
+]
+_STORY_ADJECTIVES = ["Whispering", "Silent", "Impossible", "Forgotten", "Hidden", "Fractured", "Frozen", "Burning"]
+_STORY_PREMISES = [
+    "A {subject} from {place} should not exist — and answering it may be the crew's last mistake.",
+    "When {subject2} appears at {place}, a small crew discovers the universe has been waiting for them.",
+    "No one was supposed to find {subject2} at {place}. What they bring back changes everything.",
+    "At {place}, {subject2} holds a secret older than humanity — and it is waking up.",
+]
+
+
+def niche_story_topic(niche: str, existing_topics=(), attempt: int = 0) -> dict:
+    """Niche-native story title + premise (fully-auto topic creation).
+
+    Deterministic composition from the channel niche's own themes — works
+    with zero competitors configured. Fiction niches get an original story
+    title/premise; other niches get a clean deep-dive topic. Deduped against
+    existing topics (case-insensitive substring both ways).
+    """
+    import hashlib as _hl
+    n = niche or ""
+    nl = n.lower()
+    existing = {(t or "").lower() for t in existing_topics}
+    if not is_fiction_text(nl):
+        theme = n.split(".")[0].strip()[:70] or "this niche"
+        return {"title": f"Deep dive: {theme}", "premise": "", "fiction": False}
+    subjects: list[str] = []
+    places: list[str] = []
+    for triggers, subs, pls in _STORY_MOTIFS:
+        if any(t in nl for t in triggers):
+            subjects += subs
+            places += pls
+    if not subjects:
+        subjects = ["Hidden Signal", "Forgotten World", "Silent Mystery"]
+    if not places:
+        places = ["Deep Space", "an Uncharted World", "the Edge of the Map"]
+    seed_src = f"{nl}|{attempt}|{len(existing)}"
+    seed = int(_hl.md5(seed_src.encode()).hexdigest()[:8], 16)
+
+    def _pick(lst, salt):
+        return lst[(seed + salt * 2654435761 + attempt * 97) % len(lst)]
+
+    candidates: list[tuple[str, str, str]] = []  # title, subject, place
+    for a in range(60):
+        subj = subjects[(seed + a * 7 + attempt) % len(subjects)]
+        place = places[(seed // 3 + a * 11 + attempt) % len(places)]
+        adj = _STORY_ADJECTIVES[(seed + a * 13) % len(_STORY_ADJECTIVES)]
+        patterns = [
+            f"{subj} from {place}",
+            f"The {subj} of {place}",
+            f"Last {subj.split()[-1]} at {place}",
+            f"{subj}: {place}",
+            f"The {adj} {subj.split()[-1]}",  # The Whispering Signal
+        ]
+        title = patterns[a % len(patterns)].strip()
+        # de-dupe awkward repeats like "Signal from Signal ..."
+        title = title.replace(" from Signal", " in the Static") if title.startswith("Signal from") else title
+        candidates.append((title, subj, place))
+    for title, subj, place in candidates:
+        tl = title.lower()
+        if any(tl in e or e in tl for e in existing if e):
+            continue
+        premise_t = _STORY_PREMISES[(seed + attempt) % len(_STORY_PREMISES)]
+        premise = premise_t.format(subject=subj.lower(), subject2="the " + subj.lower(), place=place)
+        return {"title": title, "premise": f"Original science-fiction story. {premise}", "fiction": True,
+                "subject": subj, "place": place}
+    # everything collided (shouldn't happen): numbered variant
+    title = f"{candidates[0][0]} — Part {attempt + 2}" if candidates else "The Hidden Signal"
+    return {"title": title, "premise": "An original science-fiction story of mystery and first contact.",
+            "fiction": True, "subject": "Hidden Signal", "place": "Deep Space"}
+
+
 def topic_phrases(videos: list[dict], top_n: int = 6) -> list[dict]:
     """Top recurring *phrases* (adjacent content-word pairs) in competitor titles —
     preserves the actual topic instead of collapsing titles to single words.
@@ -226,7 +327,8 @@ def topic_phrases(videos: list[dict], top_n: int = 6) -> list[dict]:
 
 
 def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: list[dict],
-                         own_videos: list[dict] | None = None, target_minutes: float = 10.0) -> dict:
+                         own_videos: list[dict] | None = None, target_minutes: float = 10.0,
+                         profile: dict | None = None) -> dict:
     """Tier-labelled research report (blueprint §6.4)."""
     base = score_idea(topic, niche, target_minutes)
     tw = _content_words(topic)
@@ -259,7 +361,19 @@ def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: l
                     own_adj, own_note = -6.0, f"your similar past videos averaged {ratio:.1f}x channel median views (underperformed)"
     except Exception:
         own_adj, own_note = 0.0, ""
-    total_adj = saturation_adj + breakout_adj + own_adj
+    # Learned ChannelProfile: words that historically overperform on THIS
+    # channel (from real snapshots) adjust the score beyond the ±6 own-note.
+    profile_adj = 0.0
+    if profile:
+        try:
+            _tw = _content_words(topic)
+            _strong = {str(w).lower() for w in (profile.get("strong_words") or [])}
+            _weak = {str(w).lower() for w in (profile.get("weak_words") or [])}
+            profile_adj = 4.0 * len(_tw & _strong) - 3.0 * len(_tw & _weak)
+            profile_adj = max(-8.0, min(12.0, profile_adj))
+        except Exception:
+            profile_adj = 0.0
+    total_adj = saturation_adj + breakout_adj + own_adj + profile_adj
     score = round(base["score"] + total_adj + (3 if saturation else 0), 1)
     unknowns = ["competitor view counts/velocity (needs API tier or repeated RSS observations)"]
     if tier == "heuristic":
@@ -281,6 +395,7 @@ def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: l
             "own_channel_videos": len(own_videos or []),
             "own_history_adjustment": own_adj,
             "own_history_note": own_note,
+            "profile_adjustment": profile_adj,
         },
         "original_angle_hint": (f"Address '{topic}' through the strongest recurring phrase "
                                 f"('{phrases[0]['phrase'] if phrases else (clusters[0]['term'] if clusters else 'your niche core')}') "
@@ -301,6 +416,146 @@ def niche_discovery(seed_topics: list[str], niche: str, tier: str,
     return sorted(ranked, key=lambda x: x["score"], reverse=True)
 
 
+def _discovery_queries(niche: str) -> list[str]:
+    nl = (niche or "").lower()
+    queries = []
+    for keys, q in ((("science fiction", "sci-fi"), "science fiction stories"),
+                    (("horror",), "cosmic horror stories"),
+                    (("mystery",), "mystery stories"),
+                    (("comic", "graphic novel"), "dark comic stories"),
+                    (("space", "planet", "alien"), "deep space mystery")):
+        if any(k in nl for k in keys):
+            queries.append(q)
+    words = [w for w in re.findall(r"[a-z]{4,}", nl) if w not in _GENERIC]
+    if words:
+        queries.append(" ".join(words[:3]) + " stories")
+    return list(dict.fromkeys(queries))[:3]
+
+
+def discover_competitors(store, channel_id: str, niche: str, yt=None, max_new: int = 3) -> list[dict]:
+    """Weekly auto-discovery via YouTube search (quota-guarded): find breakout
+    channels in this niche, vet by subscribers/views, register top newcomers.
+    Returns added competitor rows. Never raises."""
+    added = []
+    try:
+        from .publishing import YouTubeProvider
+        yt = yt or YouTubeProvider(store)
+        if not yt.connected():
+            return []
+        if not YouTubeProvider.quota_ok(store, 700):
+            store.log_event("discovery_skipped_quota", "Competitor discovery skipped: daily quota guard", channel_id=channel_id, actor="autopilot")
+            return []
+        own_id = ""
+        try:
+            own_id = yt.own_channel_id()
+        except Exception:
+            own_id = ""
+        existing_urls = {(c.get("channel_url") or "") for c in store.list_competitors(channel_id)}
+        cand_ids: dict = {}
+        for q in _discovery_queries(niche):
+            for hit in yt.search_channels(q, max_results=10):
+                cid = hit["channel_id"]
+                if cid and cid != own_id and cid not in cand_ids:
+                    cand_ids[cid] = hit.get("title", "")
+        if not cand_ids:
+            return []
+        stats = yt.channel_stats(list(cand_ids.keys()))
+        import math as _m
+        ranked = sorted(stats.items(),
+                        key=lambda kv: (_m.log10(kv[1].get("view_count", 0) + 1) + _m.log10(kv[1].get("subscribers", 0) + 1)),
+                        reverse=True)
+        for cid, st in ranked:
+            if len(added) >= max_new:
+                break
+            url = f"https://www.youtube.com/channel/{cid}"
+            if any(cid in u for u in existing_urls):
+                continue
+            row = store.add_competitor(channel_id, st.get("title") or cand_ids.get(cid, "Discovered channel"),
+                                       channel_url=url,
+                                       rss_url=f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}",
+                                       source="discovery")
+            added.append(row)
+            store.log_event("competitor_discovered",
+                            f"Auto-discovered competitor: {row['name']} ({st.get('subscribers', 0):,} subs, {st.get('video_count', 0)} videos)",
+                            channel_id=channel_id, actor="autopilot")
+        return added
+    except Exception as e:
+        try:
+            store.log_event("discovery_error", f"Competitor discovery failed: {e}", channel_id=channel_id, actor="autopilot")
+        except Exception:
+            pass
+        return added
+
+
+def refresh_competitor_stats(store, channel_id: str, yt=None, per_channel: int = 20) -> dict:
+    """Pull real view counts for competitors' latest uploads (API tier) into
+    competitor_videos.raw + time-series snapshots. Best-effort, quota-guarded."""
+    out = {"competitors": 0, "videos_updated": 0}
+    try:
+        from .publishing import YouTubeProvider
+        yt = yt or YouTubeProvider(store)
+        if not yt.connected() or not YouTubeProvider.quota_ok(store, 300):
+            return out
+        for comp in store.list_competitors(channel_id):
+            url = comp.get("channel_url") or ""
+            m = re.search(r"(UC[\w-]{20,})", url + " " + (comp.get("rss_url") or ""))
+            if not m:
+                continue
+            cid = m.group(1)
+            stats = yt.channel_stats([cid]).get(cid) or {}
+            up = stats.get("uploads_playlist")
+            if not up:
+                continue
+            ids = yt.fetch_uploads(up, max_results=per_channel)
+            if not ids:
+                continue
+            pub = yt.fetch_public_video_stats(ids)
+            out["competitors"] += 1
+            for vid, st in pub.items():
+                store.upsert_competitor_video(comp["id"], vid, st.get("title", ""),
+                                              f"https://www.youtube.com/watch?v={vid}", st.get("published_at", ""),
+                                              {"views": st.get("views"), "likes": st.get("likes"),
+                                               "comments": st.get("comments"), "duration": st.get("duration"),
+                                               "tags": st.get("tags"), "source": "youtube-api"})
+                store.add_competitor_snapshot(comp["id"], vid, st.get("views", 0), st.get("likes", 0), st.get("comments", 0))
+                out["videos_updated"] += 1
+        return out
+    except Exception:
+        return out
+
+
+def compute_channel_profile(videos: list[dict], snapshots: list[dict]) -> dict:
+    """Learned profile from REAL own-channel results: title words of
+    overperformers (top quartile by latest views) vs underperformers.
+    Persisted by the caller; consumed by deep_research_report scoring."""
+    analysis = analyze_performance(videos, snapshots)
+    rows = [r for r in analysis["videos"] if r.get("latest_views") is not None]
+    profile = {"strong_words": [], "weak_words": [], "videos_analyzed": len(rows),
+               "median_views": None, "best_runtime_bucket_min": None}
+    if len(rows) >= 3:
+        vals = sorted(r["latest_views"] for r in rows)
+        profile["median_views"] = vals[len(vals) // 2]
+        top = rows[:max(1, len(rows) // 4)] if False else sorted(rows, key=lambda r: -r["latest_views"])[:max(1, len(rows) // 4)]
+        bottom = sorted(rows, key=lambda r: r["latest_views"])[:max(1, len(rows) // 4)]
+        from collections import Counter as _C
+        top_words = _C(w for r in top for w in _content_words(r.get("title") or ""))
+        bot_words = _C(w for r in bottom for w in _content_words(r.get("title") or ""))
+        profile["strong_words"] = [w for w, n in top_words.most_common(12) if n >= 2 and bot_words.get(w, 0) == 0] or                                   [w for w, n in top_words.most_common(6)]
+        profile["weak_words"] = [w for w, n in bot_words.most_common(12) if n >= 2 and top_words.get(w, 0) == 0]
+        # runtime bucket with best avg-view-duration retention (from video durations)
+        dur_by_id = {v["id"]: (v.get("duration_sec") or 0) for v in videos}
+        buckets: dict = {}
+        for r in rows:
+            d = dur_by_id.get(r["video_id"], 0)
+            avd = r.get("latest_avg_view_duration_sec")
+            if d and avd:
+                b = "short<5m" if d < 300 else ("mid5-10m" if d <= 600 else "long>10m")
+                buckets.setdefault(b, []).append(avd / max(1.0, d))
+        if buckets:
+            profile["best_runtime_bucket_min"] = max(buckets, key=lambda b: sum(buckets[b]) / len(buckets[b]))
+    return profile
+
+
 def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:
     """Rule-based auto-study of own-channel results (blueprint §11)."""
     by_video: dict[str, list[dict]] = {}
@@ -308,7 +563,7 @@ def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:
         by_video.setdefault(s["video_id"], []).append(s)
     rows = []
     for v in videos:
-        snaps = by_video.get(v["id"], [])
+        snaps = sorted(by_video.get(v["id"], []), key=lambda s: s.get("created_at") or 0)
         views = [s["metrics"].get("views") for s in snaps if s["metrics"].get("views") is not None]
         ctrs = [s["metrics"]["ctr_percent"] for s in snaps if s["metrics"].get("ctr_percent") is not None]
         durs = [s["metrics"]["avg_view_duration_sec"] for s in snaps

@@ -12,10 +12,13 @@ Toggles (Settings): AUTO_UPLOAD (default on per product decision, but only
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import uuid
 from pathlib import Path
+
+logger = logging.getLogger("yovideo.publishing")
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
           "https://www.googleapis.com/auth/youtube.readonly",
@@ -152,6 +155,27 @@ class SimulatorProvider:
         return {"record_id": pid, "external_id": ext, "status": "simulated", "url": ""}
 
 
+def youtube_category_id(text: str, meta_category=None) -> str:
+    """YouTube category for a video. Fiction/story markers win FIRST (a sci-fi
+    story is Entertainment 24, not Science & Tech 28); explicit metadata wins
+    over everything."""
+    if meta_category:
+        return str(meta_category)
+    t = (text or "").lower()
+    rules = [
+        (("story", "stories", "fiction", "fictional", "film", "movie", "comic",
+          "dark", "horror", "mystery", "tale", "novel"), "24"),
+        (("music", "song", "album", "band"), "10"),
+        (("game", "gaming", "playthrough"), "20"),
+        (("how to", "tutorial", "learn", "course", "explained"), "27"),
+        (("science", "space", "tech", "ai ", "physics", "coding", "program"), "28"),
+    ]
+    for kws, cid in rules:
+        if any(k in t for k in kws):
+            return cid
+    return "24"
+
+
 class YouTubeProvider:
     id = "youtube"
 
@@ -204,6 +228,130 @@ class YouTubeProvider:
         cur = int(float(store.get_setting("YT_QUOTA_UNITS", "0") or 0))
         store.set_setting("YT_QUOTA_UNITS", str(cur + units))
 
+    @staticmethod
+    def quota_today(store) -> int:
+        import datetime as _dt
+        if store.get_setting("YT_QUOTA_DATE", "") != _dt.date.today().isoformat():
+            return 0
+        return int(float(store.get_setting("YT_QUOTA_UNITS", "0") or 0))
+
+    @staticmethod
+    def quota_ok(store, needed_units: int, cap: int = 9500) -> bool:
+        """Governor: never spend the upload reserve on research. The daily
+        project quota defaults to ~10,000 units; uploads cost 1,600."""
+        return YouTubeProvider.quota_today(store) + needed_units <= cap
+
+    def own_channel_id(self) -> str:
+        import httpx
+        with httpx.Client(timeout=30) as c:
+            r = c.get("https://www.googleapis.com/youtube/v3/channels?part=id&mine=true",
+                      headers={"Authorization": f"Bearer {self._access_token()}"})
+            r.raise_for_status()
+            items = r.json().get("items") or []
+            return items[0]["id"] if items else ""
+
+    def search_channels(self, query: str, max_results: int = 10) -> list[dict]:
+        """search.list (100 units): candidate channels for a niche query."""
+        import httpx
+        with httpx.Client(timeout=30) as c:
+            r = c.get("https://www.googleapis.com/youtube/v3/search",
+                      params={"part": "snippet", "type": "channel", "q": query,
+                              "maxResults": max_results, "order": "viewCount"},
+                      headers={"Authorization": f"Bearer {self._access_token()}"})
+            r.raise_for_status()
+            out = []
+            for it in r.json().get("items", []):
+                cid = (it.get("id") or {}).get("channelId")
+                if cid:
+                    out.append({"channel_id": cid, "title": (it.get("snippet") or {}).get("channelTitle", "")})
+        self._quota_add(self.store, 100)
+        return out
+
+    def channel_stats(self, channel_ids: list[str]) -> dict:
+        """channels.list (1 unit): subscribers, uploads playlist, total views."""
+        import httpx
+        out = {}
+        for i in range(0, len(channel_ids), 50):
+            batch = channel_ids[i:i + 50]
+            with httpx.Client(timeout=30) as c:
+                r = c.get("https://www.googleapis.com/youtube/v3/channels",
+                          params={"part": "snippet,statistics,contentDetails", "id": ",".join(batch)},
+                          headers={"Authorization": f"Bearer {self._access_token()}"})
+                r.raise_for_status()
+                for item in r.json().get("items", []):
+                    st = item.get("statistics") or {}
+                    out[item["id"]] = {
+                        "title": (item.get("snippet") or {}).get("title", ""),
+                        "subscribers": int(st.get("subscriberCount") or 0),
+                        "view_count": int(st.get("viewCount") or 0),
+                        "video_count": int(st.get("videoCount") or 0),
+                        "uploads_playlist": ((item.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads", ""),
+                    }
+        self._quota_add(self.store, 1)
+        return out
+
+    def fetch_uploads(self, uploads_playlist: str, max_results: int = 20) -> list[str]:
+        import httpx
+        with httpx.Client(timeout=30) as c:
+            r = c.get("https://www.googleapis.com/youtube/v3/playlistItems",
+                      params={"part": "contentDetails", "playlistId": uploads_playlist, "maxResults": max_results},
+                      headers={"Authorization": f"Bearer {self._access_token()}"})
+            r.raise_for_status()
+            return [it["contentDetails"]["videoId"] for it in r.json().get("items", []) if (it.get("contentDetails") or {}).get("videoId")]
+        self._quota_add(self.store, 1)
+
+    def fetch_public_video_stats(self, video_ids: list[str]) -> dict:
+        """Competitor/any public video stats (1 unit/call): views, likes,
+        comments, duration ISO8601, publishedAt, tags, title."""
+        import httpx
+        out = {}
+        for i in range(0, len(video_ids), 50):
+            batch = video_ids[i:i + 50]
+            if not batch:
+                continue
+            with httpx.Client(timeout=60) as c:
+                r = c.get("https://www.googleapis.com/youtube/v3/videos",
+                          params={"part": "statistics,snippet,contentDetails", "id": ",".join(batch)},
+                          headers={"Authorization": f"Bearer {self._access_token()}"})
+                r.raise_for_status()
+                for item in r.json().get("items", []):
+                    st = item.get("statistics") or {}
+                    sn = item.get("snippet") or {}
+                    out[item["id"]] = {"title": sn.get("title", ""),
+                                       "views": int(st.get("viewCount") or 0),
+                                       "likes": int(st.get("likeCount") or 0),
+                                       "comments": int(st.get("commentCount") or 0),
+                                       "duration": (item.get("contentDetails") or {}).get("duration", ""),
+                                       "published_at": sn.get("publishedAt", ""),
+                                       "tags": sn.get("tags") or []}
+        self._quota_add(self.store, max(0, (len(video_ids) + 49) // 50))
+        return out
+
+    def fetch_own_video_analytics(self, external_id: str, days: int = 30) -> dict:
+        """Per-video Analytics (1 unit): views, impressions, CTR, avg view
+        duration — the metrics that actually teach packaging/retention."""
+        import httpx, datetime as _dt
+        end = _dt.date.today()
+        start = end - _dt.timedelta(days=days)
+        try:
+            with httpx.Client(timeout=60) as c:
+                r = c.get("https://youtubeanalytics.googleapis.com/v2/reports",
+                          params={"ids": "channel==MINE", "startDate": start.isoformat(), "endDate": end.isoformat(),
+                                  "filters": f"video=={external_id}",
+                                  "metrics": "views,impressions,impressionsCTR,averageViewDuration,estimatedMinutesWatched"},
+                          headers={"Authorization": f"Bearer {self._access_token()}"})
+                r.raise_for_status()
+                rows = r.json().get("rows") or []
+        except Exception as e:
+            logger.warning("own-video analytics failed for %s: %s", external_id, e)
+            return {}
+        self._quota_add(self.store, 1)
+        if not rows:
+            return {}
+        v = rows[0]
+        return {"views": v[0], "impressions": v[1], "ctr_percent": round(float(v[2]), 2),
+                "avg_view_duration_sec": float(v[3]), "estimated_minutes_watched": v[4]}
+
     def fetch_analytics(self, days: int = 28) -> dict:
         """Real YouTube Analytics (channel totals, last `days`). Raises on failure."""
         import httpx, datetime as _dt
@@ -247,19 +395,8 @@ class YouTubeProvider:
     def publish(self, store, video: dict, visibility: str) -> dict:
         import httpx
         meta = video.get("metadata") or {}
-        _cat_text = f"{video.get('title') or ''} {meta.get('description', '')} {meta.get('niche', '')}".lower()
-        _cat_rules = [
-            (("science", "space", "tech", "ai ", "physics", "coding", "program"), "28"),   # Science & Technology
-            (("music", "song", "album", "band"), "10"),                                     # Music
-            (("game", "gaming", "playthrough"), "20"),                                      # Gaming
-            (("how to", "tutorial", "learn", "course", "explained"), "27"),                 # Education / Howto
-            (("story", "mystery", "fiction", "film", "movie", "comic", "dark", "horror"), "24"),  # Entertainment
-        ]
-        _cat = meta.get("category_id") or "24"
-        for _kws, _cid in _cat_rules:
-            if any(k in _cat_text for k in _kws):
-                _cat = _cid
-                break
+        _cat = youtube_category_id(f"{video.get('title') or ''} {meta.get('description', '')} {meta.get('niche', '')}",
+                                   meta.get("category_id"))
         body = {"snippet": {"title": (video.get("title") or "Untitled")[:100],
                             "description": meta.get("description", ""),
                             "tags": meta.get("tags", []),
@@ -268,7 +405,22 @@ class YouTubeProvider:
         token = self._access_token()
         path = Path(video["path"])
         size = path.stat().st_size
-        with httpx.Client(timeout=300) as c:
+        logger.info("YouTube upload starting: %s (%.1f MB, category %s, %s)", body["snippet"]["title"][:60], size / 1e6, _cat, visibility)
+        store.log_event("youtube_upload_start",
+                        f"Uploading '{body['snippet']['title'][:60]}' ({size / 1e6:.0f} MB, {visibility})",
+                        video_id=video["id"], actor="autopilot")
+
+        def _resume_offset(headers):
+            rng = headers.get("Range", "") or ""
+            if "=" in rng and "-" in rng.split("=", 1)[1]:
+                try:
+                    return int(rng.split("=", 1)[1].split("-")[1].split("/")[0]) + 1
+                except Exception:
+                    return None
+            return None
+
+        ext = ""
+        with httpx.Client(timeout=httpx.Timeout(300.0, connect=30.0)) as c:
             r = c.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
                        json=body, headers={"Authorization": f"Bearer {token}",
                                            "Content-Type": "application/json",
@@ -277,39 +429,65 @@ class YouTubeProvider:
             r.raise_for_status()
             upload_url = r.headers["Location"]
             self._quota_add(store, 1600)
-            # chunked resumable upload: 8MB ranges, resume query on failure
+            # chunked resumable upload: 8MB ranges streamed from disk, resume
+            # query on failure, hard retry cap (was: whole file in RAM,
+            # unbounded silent loop that could hang a cycle forever).
             chunk = 8 * 1024 * 1024
             offset = 0
-            ext = ""
-            data = path.read_bytes()
-            while offset < size:
-                end = min(size, offset + chunk)
-                piece = data[offset:end]
-                try:
-                    r2 = c.put(upload_url, content=piece, headers={
-                        "Content-Type": "video/mp4",
-                        "Content-Range": f"bytes {offset}-{end - 1}/{size}"})
-                except Exception:
-                    # query resume status: server replies 308 + Range: bytes=0-<n>
-                    q = c.put(upload_url, content=b"", headers={"Content-Range": f"bytes */{size}"})
-                    rng = q.headers.get("Range", "")
-                    if "=" in rng:
-                        offset = int(rng.split("=")[1].split("-")[1]) + 1
+            failures = 0
+            last_pct = -1
+            with open(path, "rb") as fh:
+                while offset < size:
+                    end = min(size, offset + chunk)
+                    fh.seek(offset)
+                    piece = fh.read(end - offset)
+                    try:
+                        r2 = c.put(upload_url, content=piece, headers={
+                            "Content-Type": "video/mp4",
+                            "Content-Range": f"bytes {offset}-{end - 1}/{size}"})
+                    except Exception as e:
+                        failures += 1
+                        if failures > 6:
+                            raise RuntimeError(f"upload failed after {failures} tries at {offset}/{size} bytes: {e}")
+                        logger.warning("upload chunk failed (%s), querying resume position…", e)
+                        q = c.put(upload_url, content=b"", headers={
+                            "Content-Range": f"bytes */{size}"})
+                        if q.status_code in (200, 201):
+                            ext = q.json().get("id", "")
+                            break
+                        _n = _resume_offset(q.headers)
+                        offset = _n if _n is not None else offset
                         continue
-                    raise
-                if r2.status_code in (200, 201):
-                    ext = r2.json().get("id", "")
-                    break
-                if r2.status_code == 308:
-                    rng = r2.headers.get("Range", "")
-                    if "=" in rng:
-                        offset = int(rng.split("=")[1].split("-")[1]) + 1
+                    failures = 0
+                    if r2.status_code in (200, 201):
+                        ext = r2.json().get("id", "")
+                        break
+                    if r2.status_code == 308:
+                        _n = _resume_offset(r2.headers)
+                        offset = _n if _n is not None else end
+                        _pct = int(offset / size * 100) if size else 100
+                        if _pct != last_pct and (_pct % 10 == 0 or _pct == 100):
+                            logger.info("upload progress %d%% (%d/%d bytes)", _pct, offset, size)
+                            last_pct = _pct
+                        continue
+                    r2.raise_for_status()
+            if not ext:
+                # All bytes sent but no id captured (final response lost or a
+                # 308 carrying a full Range): ask YouTube for upload status.
+                try:
+                    q = c.put(upload_url, content=b"", headers={"Content-Range": f"bytes */{size}"})
+                    if q.status_code in (200, 201):
+                        ext = q.json().get("id", "")
+                        logger.info("upload finalized via status query: %s", ext)
                     else:
-                        offset = end
-                    continue
-                r2.raise_for_status()
+                        logger.warning("upload status query returned %s (no video id)", q.status_code)
+                except Exception as e:
+                    logger.warning("upload status query failed: %s", e)
+
         pid = store.add_publish_record(video["id"], self.id, "uploaded", ext,
-                                       f"https://youtu.be/{ext}" if ext else "", visibility, {"title": body["snippet"]["title"]})
+                                       f"https://youtu.be/{ext}" if ext else "", visibility,
+                                       {"title": body["snippet"]["title"], "category_id": str(_cat),
+                                        "tags": (meta.get("tags") or [])[:8], "thumbnail": "pending"})
         try:
             import time as _t
             store.update_video(video["id"], published_at=_t.time())
@@ -329,10 +507,59 @@ class YouTubeProvider:
                 self._quota_add(store, 50)
         except Exception as e:
             thumb_result = f"failed: {type(e).__name__}"
+        # surface the thumbnail outcome ON the publish record (Library badge),
+        # not only buried in Activity
+        try:
+            _rec = next((r for r in store.list_publish_records(video["id"]) if r["id"] == pid), None)
+            if _rec:
+                _detail = {**(_rec.get("detail") or {}), "thumbnail": thumb_result}
+                store.conn.execute("UPDATE publish_records SET detail=? WHERE id=?", (json.dumps(_detail), pid))
+                store.conn.commit()
+        except Exception:
+            logger.exception("failed to persist thumbnail outcome on publish record")
         store.log_event("youtube_thumbnail", f"Thumbnail upload for {ext}: {thumb_result}",
                         video_id=video["id"], detail={"result": thumb_result})
         return {"record_id": pid, "external_id": ext, "status": "uploaded",
                 "url": f"https://youtu.be/{ext}" if ext else "", "thumbnail": thumb_result}
+
+
+def upload_custom_thumbnail(store, video: dict, external_id: str) -> str:
+    """(Re)push the local custom thumbnail to an existing YouTube video.
+    Used after channel verification — publish dedup otherwise blocks retry.
+    Returns a status string recorded on the publish record."""
+    import httpx
+    thumb = video.get("thumbnail_path")
+    if not ext_ok(external_id):
+        return "failed: no external video id"
+    if not thumb or not Path(thumb).exists():
+        return "failed: no local thumbnail file"
+    mime = "image/jpeg" if str(thumb).lower().endswith((".jpg", ".jpeg")) else "image/png"
+    try:
+        yt = YouTubeProvider(store)
+        with httpx.Client(timeout=120) as c:
+            tr = c.post(f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={external_id}",
+                        headers={"Authorization": f"Bearer {yt._access_token()}", "Content-Type": mime},
+                        content=Path(thumb).read_bytes())
+        result = f"status {tr.status_code}"
+        if tr.status_code >= 400:
+            result += f": {tr.text[:160]}"
+    except Exception as e:
+        result = f"failed: {type(e).__name__}: {str(e)[:120]}"
+    try:
+        rec = next((r for r in store.list_publish_records(video["id"]) if r.get("external_id") == external_id), None)
+        if rec:
+            detail = {**(rec.get("detail") or {}), "thumbnail": result}
+            store.conn.execute("UPDATE publish_records SET detail=? WHERE id=?", (json.dumps(detail), rec["id"]))
+            store.conn.commit()
+    except Exception:
+        logger.exception("failed to persist thumbnail retry result")
+    store.log_event("youtube_thumbnail", f"Thumbnail upload for {external_id}: {result}",
+                    video_id=video["id"], detail={"result": result})
+    return result
+
+
+def ext_ok(ext) -> bool:
+    return bool(ext and len(str(ext)) >= 6)
 
 
 def publish_video(store, video: dict) -> dict:
@@ -358,5 +585,11 @@ def publish_video(store, video: dict) -> dict:
         pid = store.add_publish_record(video["id"], "gate", "skipped_auto_upload_off", "", "", visibility, {})
         return {"status": "skipped_auto_upload_off", "record_id": pid}
     yt = YouTubeProvider(store)
+    if yt.connected() and not YouTubeProvider.quota_ok(store, 1650):
+        pid = store.add_publish_record(video["id"], "gate", "blocked_quota", "", "", visibility,
+                                       {"quota_today": YouTubeProvider.quota_today(store),
+                                        "needed": 1650, "note": "daily YouTube quota nearly exhausted — publish reserved, will retry after reset (midnight Pacific)"})
+        store.log_event("publish_blocked_quota", "Publish blocked: daily YouTube quota reserve reached", video_id=video["id"], actor="autopilot")
+        return {"status": "blocked_quota", "record_id": pid}
     provider = yt if yt.connected() else SimulatorProvider()
     return provider.publish(store, video, visibility)

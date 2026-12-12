@@ -215,6 +215,12 @@ def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int
         for ch in chunks:
             start = sc.get("start", 0) + ch["start"]
             txt = esc(ch["text"].upper() if _upper else ch["text"])
+            if _karaoke:
+                # true karaoke: per-word \kf sweep (centiseconds per word)
+                _ws = txt.split()
+                if len(_ws) > 1:
+                    _cs = max(1, int(ch["duration"] * 100 / len(_ws)))
+                    txt = " ".join(f"{{\\kf{_cs}}}{w}" for w in _ws)
             lines.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(start + ch['duration'])},Default,,0,0,0,,{txt}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
@@ -249,6 +255,46 @@ _MUSIC_MOODS = {
 MUSIC_MOODS = tuple(_MUSIC_MOODS.keys())
 
 
+def generate_light_bed(duration_sec: float, out_path: Path, seed_text: str = "studio") -> Path:
+    """Ultra-light background bed: slow sparse pad chords only — no melody,
+    no pulse, no arp. Designed to sit far under narration and be felt, not
+    heard (the 'light background music' option). Deterministic per seed."""
+    import math, random, wave
+    sr = 48000
+    n = int(sr * max(1.0, duration_sec))
+    seed = int.from_bytes(hashlib.sha256(f"light:{seed_text}".encode()).digest()[:8], "little")
+    rng = random.Random(seed)
+    chords = [[220, 261.63, 329.63], [174.61, 220, 261.63], [196, 246.94, 293.66], [164.81, 196, 246.94]]
+    _tr = 2 ** (rng.choice([-2, -1, 0, 1, 2]) / 12)
+    chords = [[f * _tr for f in ch] for ch in chords]
+    chord_dur = 8.0 * rng.choice([0.85, 1.0, 1.0, 1.15])
+    frames = [0.0] * n
+    def _tone(start_s, dur_s, freq, amp):
+        s0 = int(start_s * sr); m = int(dur_s * sr)
+        for i in range(max(0, m)):
+            idx = s0 + i
+            if idx >= n:
+                break
+            t = i / sr
+            env = min(1.0, i / (sr * 1.2)) * min(1.0, (m - i) / (sr * 1.2))
+            frames[idx] += (math.sin(2 * math.pi * freq * t) + 0.18 * math.sin(4 * math.pi * freq * t)) * amp * env
+    rot = seed % 4
+    for ci in range(int(duration_sec / chord_dur) + 2):
+        for f in chords[(ci + rot) % 4]:
+            _tone(ci * chord_dur, chord_dur, f, 0.10)
+    peak = max(1e-6, max(abs(x) for x in frames))
+    gain = 0.10 / peak
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+        buf = bytearray()
+        for x in frames:
+            v = int(max(-32767, min(32767, x * gain * 32767)))
+            buf += v.to_bytes(2, "little", signed=True)
+        wf.writeframes(bytes(buf))
+    return out_path
+
+
 def generate_music_bed(duration_sec: float, out_path: Path, seed_text: str = "studio",
                        mood: str = "calm") -> Path:
     """Procedural music v2: mood × progression × seeded layers (pad/arp/bass).
@@ -278,20 +324,38 @@ def generate_music_bed(duration_sec: float, out_path: Path, seed_text: str = "st
                 v += math.sin(2 * math.pi * freq * (hi + 1) * t) * ha
             frames[idx] += v * amp * env
 
+    # per-mood timbre: harmonic recipe differs audibly between beds
+    _harmonics = {"dark": (1.0, 0.35, 0.10), "cinematic": (1.0, 0.22, 0.06),
+                  "inspirational": (1.0, 0.28, 0.12), "upbeat": (1.0, 0.18),
+                  "lofi": (0.8, 0.30, 0.08), "calm": (1.0, 0.15), "corporate": (1.0, 0.18)}.get(mood, (1.0, 0.15))
+    _melody_on = mood in ("cinematic", "inspirational", "dark", "lofi")
+    _pulse_on = mood in ("cinematic", "dark", "upbeat")
+    _mel_deg = 0
     total_chords = int(duration_sec / chord_dur) + 2
     for ci in range(total_chords):
         base = ci * chord_dur
+        # intensity arc: sparse intro/outro, full middle (chapter-level dynamics)
+        _frac = base / max(1.0, duration_sec)
+        _sparse = _frac < 0.12 or _frac > 0.92
         freqs = [f * transpose for f in prog[(ci + rotation) % len(prog)]]
         if "pad" in cfg["layers"]:
             for f in freqs:
-                add_tone(base, chord_dur, f, 0.20, (0.6, 0.15))
+                add_tone(base, chord_dur, f, 0.20, _harmonics)
         if "bass" in cfg["layers"]:
-            add_tone(base, chord_dur, freqs[0] / 2, 0.22, (0.8, 0.2))
-        if "arp" in cfg["layers"]:
+            add_tone(base, chord_dur, freqs[0] / 2, 0.22, (1.0, 0.25, 0.06))
+        if "arp" in cfg["layers"] and not _sparse:
             step = chord_dur / 8
             for k in range(8):
                 f = freqs[rng.randrange(len(freqs))] * (2 if rng.random() < 0.3 else 1)
-                add_tone(base + k * step, step * 0.9, f, 0.10, (1.0, 0.15))
+                add_tone(base + k * step, step * 0.9, f, 0.10, _harmonics)
+        if _pulse_on and not _sparse:
+            for k in range(2):
+                add_tone(base + k * chord_dur / 2, 0.22, 55.0 * transpose, 0.16, (1.0, 0.3))
+        if _melody_on and not _sparse:
+            # seeded random-walk melody over chord tones + octave (variation per video)
+            _mel_deg = max(0, min(7, _mel_deg + rng.choice([-2, -1, -1, 0, 1, 1, 2])))
+            _pool = sorted(freqs) + [f * 2 for f in freqs]
+            add_tone(base, chord_dur * 0.9, _pool[_mel_deg % len(_pool)], 0.075, _harmonics)
     peak = max(1e-6, max(abs(x) for x in frames))
     gain = cfg["gain"] / peak
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -496,14 +560,8 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
     if gutter_input is not None:
         filt += f";[{label}][{gutter_input}:v]overlay=0:0:enable='between(t,0,0.18)'[vg]"
         label = "vg"
-    # fade transitions (in/out except at file edges)
-    chain = f"[{label}]"
-    if idx > 0:
-        chain += f"fade=t=in:st=0:d=0.3"
-    if idx < total_scenes - 1:
-        mid = f",fade=t=out:st={max(0.0, sc['duration'] - 0.3):.3f}:d=0.3" if idx > 0 else f"fade=t=out:st={max(0.0, sc['duration'] - 0.3):.3f}:d=0.3"
-        chain += mid
-    filt += f";{chain}[vout]"
+    # hard cut to next panel — no fade transitions
+    filt += f";[{label}]null[vout]"
     cmd += ["-filter_complex", filt, "-map", "[vout]", "-an", "-t", f"{sc['duration']:.3f}"]
     cmd += encoder_args(encoder, height)
     cmd += [str(seg)]
@@ -515,10 +573,15 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
                  width: int = 1280, height: int = 720, chapters: list[dict] | None = None,
                  music=True, seed_text: str = "studio", mood: str = "calm",
                  caption_mode: str = "burned", caption_style: dict | None = None,
-                 on_progress=None) -> Path:
-    """music: True/'generated' -> procedural bed in `mood`; Path -> imported
-    track looped; False/'off' -> narration only.
+                 on_progress=None, music_offset: float = 0.0, light_generated: bool = False) -> Path:
+    """music: True/'generated-light' -> ultra-light sparse bed; 'generated'
+    -> full procedural bed in `mood`; Path -> imported track looped from
+    `music_offset`; False/'off' -> narration only.
+    Hard cuts only: no fades, no atmosphere overlays, no chapter stings.
     caption_mode: burned (default) | soft | both | off."""
+    # Hard cuts only (user direction): no atmosphere overlays, no letterbox.
+    for _sc in scenes:
+        _sc["atmosphere"] = []
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found on PATH. Install: brew install ffmpeg")
@@ -564,27 +627,21 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
     if music_on:
         if isinstance(music, Path) and music.exists():
             bed = music
-            bed_input_args = ["-stream_loop", "-1", "-i", str(bed)]
+            _off = ["-ss", str(music_offset)] if music_offset and music_offset > 0 else []
+            bed_input_args = ["-stream_loop", "-1"] + _off + ["-i", str(bed)]
+        elif light_generated or (isinstance(music, str) and music == "generated-light"):
+            bed = generate_light_bed(total_dur, workdir / "_music.wav", seed_text)
+            bed_input_args = ["-i", str(bed)]
         else:
             bed = generate_music_bed(total_dur, workdir / "_music.wav", seed_text,
                                      mood if isinstance(music, str) and music != "generated" else mood)
             bed_input_args = ["-i", str(bed)]
-        sting = generate_sting(workdir / "_sting.wav")
-        chap_starts = [c["start_sec"] for c in (chapters or []) if c.get("start_sec", 0) > 0.5]
+        # narration + music bed only — no chapter stings (clean, unobtrusive)
         filt = concat_f + ";[aout]asplit[n1][n2]"
-        # sidechain-ducked music
         bed_idx = n
         filt += f";[{bed_idx}:a][n1]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=250[mduck]"
-        labels = ["[n2]", "[mduck]"]
-        inputs = [str(bed)]
-        # stings at chapter starts (delayed, quiet)
-        sting_idx = bed_idx + 1
-        for si, st in enumerate(chap_starts[:12]):
-            filt += f";[{sting_idx}:a]adelay={int(st*1000)}|{int(st*1000)},volume=0.5[s{si}]"
-            labels.append(f"[s{si}]")
-            inputs.append(str(sting))
-        filt += ";" + "".join(labels) + f"amix=inputs={len(labels)}:weights='1 0.4" + (" 0.25" * len(chap_starts[:12])) + "':normalize=0,loudnorm=I=-14:TP=-1:LRA=11[a]"
-        cmd = base + bed_input_args + sum([["-i", p] for p in inputs[1:]], []) + \
+        filt += ";[n2][mduck]amix=inputs=2:weights='1 0.4':normalize=0,loudnorm=I=-14:TP=-1:LRA=11[a]"
+        cmd = base + bed_input_args + \
               ["-filter_complex", filt, "-map", "[a]", "-ar", "48000", str(narr)]
     else:
         cmd = base + ["-filter_complex", concat_f + ",loudnorm=I=-14:TP=-1:LRA=11[a]",
@@ -611,12 +668,14 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
 
 # ------------------------------------------------------------- thumbnails -
 _STOP = {"the", "a", "an", "and", "of", "to", "in", "for", "how", "what", "why", "is", "are",
-         "with", "your", "you", "explained", "beginners", "guide"}
+         "with", "your", "you", "explained", "beginners", "guide", "from", "into", "over", "under", "with", "upon", "per"}
 
 
-def key_words(title: str, max_words: int = 4) -> str:
+def key_words(title: str, max_words: int = 3) -> str:
+    """Thumbnail punch text: 2-3 words max (readable at 320px mobile size).
+    Numbers kept (they're hooks: '10 Years', '3:47 AM')."""
     words = [w for w in title.replace("?", "").replace(":", " ").split()
-             if w.lower().strip(",.!") not in _STOP and len(w) > 2]
+             if w.lower().strip(",.!") not in _STOP and (len(w) > 2 or any(ch.isdigit() for ch in w))]
     return " ".join(words[:max_words]).upper() or title.upper()[:24]
 
 
@@ -653,7 +712,7 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
             r = max(1, (hy - int(height * 0.5)) // step // 3)
             hd.ellipse([hx, hy, hx + r * 2, hy + r * 2], fill=(0, 0, 0))
     d = ImageDraw.Draw(img)
-    kw = key_words(title, max_words=6)
+    kw = key_words(title, max_words=3)
     from .fonts import caption_font
     # shrink-to-fit: reduce font until the key text fits 2 lines within width
     fsize = max(44, width // 13)
@@ -670,15 +729,18 @@ def make_thumbnail(title: str, out_path: Path, width: int = 1280, height: int = 
             ls.append(c)
         return ls
     lines = _wrap2(kw, font)
-    while len(lines) > 2 and fsize > 28:
+    # shrink-to-fit BOTH width (<=2 lines) and height (text block must end
+    # above the bottom edge — the old fixed 170px block clipped line 2)
+    _block_h = lambda n, fs: int(n * fs * 1.25)
+    while fsize > 24 and (len(lines) > 2 or _block_h(min(2, len(lines)), fsize) > height * 0.34):
         fsize = int(fsize * 0.85)
         font = caption_font(fsize)
         lines = _wrap2(kw, font)
-    # accent bar
-    d.rectangle([50, height - 190, 50 + width // 9, height - 176], fill=(255, 184, 64))
-    y = height - 170
-    for ln in lines[:2]:
-        # heavy comic stroke for small-size readability
+    lines = lines[:2]
+    _bar_y = height - _block_h(len(lines), fsize) - 34
+    d.rectangle([50, _bar_y, 50 + width // 9, _bar_y + 14], fill=(255, 184, 64))
+    y = _bar_y + 24
+    for ln in lines:
         sw = max(2, width // 320)
         d.text((50, y), ln, fill=(255, 255, 255), font=font, stroke_width=sw, stroke_fill=(0, 0, 0))
         y += int(fsize * 1.25)
@@ -695,8 +757,26 @@ def make_thumbnail_variants(title: str, stills: list[Path], out_dir: Path,
         try:
             from PIL import Image, ImageStat
             with Image.open(p) as im:
-                st = ImageStat.Stat(im.convert("L"))
-                return float(st.stddev[0])
+                g = im.convert("L")
+                st = ImageStat.Stat(g)
+                mean = float(st.mean[0])
+                # penalize blown-out / near-uniform frames (white bursts score
+                # high stddev but make unreadable thumbnails)
+                score = float(st.stddev[0])
+                small = g.resize((128, 72))
+                px = list(small.getdata())
+                white_frac = sum(1 for v in px if v >= 250) / max(1, len(px))
+                if white_frac > 0.22:
+                    score *= 0.12
+                elif white_frac > 0.12:
+                    score *= 0.45
+                if mean > 215:
+                    score *= 0.15
+                elif mean > 195:
+                    score *= 0.5
+                if mean < 25:
+                    score *= 0.4
+                return score
         except Exception:
             return 0.0
     usable = [s for s in stills if s and Path(s).exists()]

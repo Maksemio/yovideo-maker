@@ -93,7 +93,7 @@ class TemplateLLM:
                 "motion": "static",
             })
         return {"topic": topic, "niche": niche, "tone": tone, "scenes": scenes,
-                "claims": [], "provider": self.id}
+                "title": topic, "claims": [], "provider": self.id}
 
 
 # --------------------------------------------------------------------------
@@ -103,19 +103,49 @@ def script_prompt(topic: str, niche: str, target_minutes: float, context: str = 
                   language: str = "English") -> str:
     n = max(4, min(120, round(150 * target_minutes / 42)))
     ctx = f"\nResearch context (use the angle and evidence; do not mention 'research'):\n{context}\n" if context else ""
+    _fiction = any(k in (topic + " " + niche).lower() for k in
+                   ("fiction", "story", "stories", "horror", "novel", "tale", "sci-fi", "science fiction", "mystery"))
+    _structure = ("\n- STORY STRUCTURE (fiction): scene 0 cold-open hook (the mystery in one breath, no intro), "
+                  "then escalating revelation beats, a midpoint twist, a climax revelation, and a final scene "
+                  "that lands the ending AND invites viewers to subscribe for the next story. "
+                  "Section titles must be distinct chapter names — never repeat a title pattern.\n"
+                  if _fiction else
+                  "\n- Clear structure: hook, setup, core content with rising stakes, payoff, memorable close.\n")
     return f"""You are a professional YouTube scriptwriter. Write a narration script for a video.
 Topic: {topic}
 Channel niche: {niche}
 Write the narration in {language}.
 Target length: about {target_minutes} minutes (~{n} scenes, 35-50 words of narration per scene).
 {ctx}
-Rules:
-- Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
+Rules:{_structure}- Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
 - NEVER invent statistics, dates, quotations or named studies. If you state a fact, it must be common knowledge; otherwise phrase as explanation/question.
 - Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (always "static" — movement comes from panel cuts and atmosphere, not camera zooms).
 - Consistency: if a character or place recurs, describe them with IDENTICAL words every time (same age, hair, outfit, features). Keep compositions wide with breathing room and leave the bottom of frame clear for captions.
-- Return ONLY a JSON object: {{"scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"static"}}], "claims": ["any factual claim made, verbatim"]}}
+- Also return "title": a compelling, specific YouTube title for THIS video (max 70 characters). For a fictional story, the story's own intriguing title (e.g. "The Whispering Signal from Europa") — never a meta label like "Deep dive: ...". For non-fiction, a clear benefit-driven title.
+- Return ONLY a JSON object: {{"title": "...", "scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"static"}}], "claims": ["any factual claim made, verbatim"]}}
 No markdown fences, no commentary."""
+
+
+def _regex_extract_scenes(text: str) -> list[dict]:
+    """Last-resort scene extraction from malformed LLM JSON: pair each
+    narration string with the following visual_brief. Internal unescaped
+    quotes survive because we anchor on the visual_brief key."""
+    import re as _re
+    scenes = []
+    for m in _re.finditer(r'"narration"\s*:\s*"', text):
+        rest = text[m.end():]
+        vb = _re.search(r'"\s*,\s*"visual_brief"\s*:\s*"', rest)
+        if not vb:
+            continue
+        narration = rest[:vb.start()].strip().replace('\\"', '"').replace("\\n", " ")
+        rest2 = rest[vb.end():]
+        endm = _re.search(r'"\s*,\s*"(motion|index)"', rest2) or _re.search(r'"\s*[,}]', rest2)
+        brief = (rest2[:endm.start()] if endm else rest2[:200]).strip().replace('\\"', '"')
+        sec_m = _re.search(r'"section"\s*:\s*"([^"]{0,80})"', text[max(0, m.start() - 240):m.start()])
+        scenes.append({"index": len(scenes),
+                       "section": sec_m.group(1) if sec_m else "Chapter",
+                       "narration": narration, "visual_brief": brief, "motion": "static"})
+    return scenes
 
 
 def parse_script_json(text: str, topic: str, niche: str, provider_id: str) -> dict:
@@ -128,7 +158,20 @@ def parse_script_json(text: str, topic: str, niche: str, provider_id: str) -> di
     start, end = cleaned.find("{"), cleaned.rfind("}")
     if start < 0 or end <= start:
         raise ProviderUnavailable(f"{provider_id}: no JSON object in output")
-    data = json.loads(cleaned[start:end + 1])
+    try:
+        data = json.loads(cleaned[start:end + 1])
+    except Exception:
+        # Tolerant repair: LLMs often emit unescaped quotes inside narration
+        # strings (strict json.loads dies; the scenes are still usable).
+        # Extract narration/visual_brief pairs by regex instead.
+        _rx = _regex_extract_scenes(cleaned)
+        if len(_rx) >= 2:
+            _tm = _re.search(r'"title"\s*:\s*"([^"]{1,100})"', cleaned)
+            return {"topic": topic, "niche": niche, "tone": "model-written",
+                    "title": (_tm.group(1).strip() if _tm else topic),
+                    "scenes": _rx, "claims": [], "provider": provider_id,
+                    "parse_repaired": True}
+        raise
     scenes_in = data.get("scenes") or []
     scenes = []
     for i, sc in enumerate(scenes_in):
@@ -146,7 +189,9 @@ def parse_script_json(text: str, topic: str, niche: str, provider_id: str) -> di
         raise ProviderUnavailable(f"{provider_id}: only {len(scenes)} usable scenes parsed")
     for i, sc in enumerate(scenes):
         sc["index"] = i
+    _title = " ".join(str(data.get("title") or "").split()).strip(" \"\'“”")[:100]
     return {"topic": topic, "niche": niche, "tone": "model-written",
+            "title": _title or topic,
             "scenes": scenes, "claims": [str(c) for c in (data.get("claims") or [])],
             "provider": provider_id}
 
@@ -215,9 +260,13 @@ class OpenRouterProvider:
             for m in cands:
                 if m["id"] == self.model_preference:
                     return m
-        # Prefer general chat models over decider/rerank specialized ones.
+        # Prefer general chat models over decider/rerank specialized ones;
+        # among those, Gemma-class models first (Brain Boost quality bar),
+        # then largest context.
         skip = ("decider", "rerank", "embed", "toolcall", "span-")
-        cands.sort(key=lambda m: any(s in m["id"] for s in skip))
+        cands.sort(key=lambda m: (any(sk in m["id"] for sk in skip),
+                                  "gemma" not in m["id"].lower(),
+                                  -(m.get("context_length") or 0)))
         return cands[0]
 
     def write_script(self, topic: str, niche: str, target_minutes: float, context: str = "", language: str = "English") -> dict:
@@ -239,6 +288,17 @@ class MLXLLMProvider:
         self.model_id = model_id or os.environ.get("STUDIO_LLM_MODEL_ID", "mlx-community/Qwen3-8B-4bit")
         self._model = None
         self._tokenizer = None
+
+    def unload(self):
+        """Free the weights (LLM must not stay resident during the 16GB FLUX
+        stage on a 32GB Mac — co-residency swaps/thrashes)."""
+        self._model = None
+        self._tokenizer = None
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+        except Exception:
+            pass
 
     def _load(self):
         if self._model is None:
@@ -264,7 +324,18 @@ class MLXLLMProvider:
                 text_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         except Exception:
             text_prompt = prompt
-        return generate(model, tokenizer, prompt=text_prompt, max_tokens=max_tokens, verbose=False)
+        try:
+            return generate(model, tokenizer, prompt=text_prompt, max_tokens=max_tokens, verbose=False)
+        except Exception as e:
+            if "memory" not in str(e).lower() and "metal" not in str(e).lower() and "command buffer" not in str(e).lower():
+                raise
+            # Metal OOM (e.g. a concurrent benchmark/download subprocess):
+            # free everything, reload fresh, retry once.
+            import gc as _gc
+            self.unload()
+            _gc.collect()
+            model, tokenizer = self._load()
+            return generate(model, tokenizer, prompt=text_prompt, max_tokens=max_tokens, verbose=False)
 
     def write_script(self, topic: str, niche: str, target_minutes: float, context: str = "", language: str = "English") -> dict:
         need = int(340 * target_minutes) + 1024  # narration+briefs+JSON at real token rates
@@ -342,6 +413,22 @@ class DiffusersImageProvider:
         self.id = "dreamlike-photoreal-2.0" if "dreamlike" in self.model_id.lower() else "flux.2-klein-4b"
         self._pipe = None
 
+    def unload(self):
+        """Drop the diffusion pipeline + MPS cache (16GB) — stage-exclusive
+        loading keeps total RSS inside a 32GB budget with <5GB swap."""
+        self._pipe = None
+        try:
+            import torch
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+        try:
+            import gc as _gc
+            _gc.collect()
+        except Exception:
+            pass
+
     def _load_pipe(self):
         if self._pipe is not None:
             return self._pipe
@@ -368,7 +455,7 @@ class DiffusersImageProvider:
         return pipe
 
     def generate(self, prompt: str, out_path: Path, width: int = 1024, height: int = 576,
-                 seed: int | None = None) -> Path:
+                 seed: int | None = None, ref_image: Path | None = None) -> Path:
         import torch
         pipe = self._load_pipe()
         generator = torch.Generator(device=self._device).manual_seed(
@@ -387,10 +474,18 @@ class DiffusersImageProvider:
                                          "extra limbs, watermark, text, letters, logo, low quality")}
         kwargs = dict(prompt=prompt, width=width, height=height, num_inference_steps=steps,
                       guidance_scale=guidance, generator=generator, **extra)
+        if ref_image is not None:
+            # Flux2KleinPipeline edit mode: conditioning on an approved
+            # character sheet is the strongest face-consistency lever.
+            try:
+                from PIL import Image as _PILImage
+                kwargs["image"] = _PILImage.open(ref_image).convert("RGB")
+            except Exception:
+                pass
         try:
             image = pipe(**kwargs).images[0]
         except TypeError:
-            kwargs.pop("guidance_scale", None); kwargs.pop("negative_prompt", None)
+            kwargs.pop("guidance_scale", None); kwargs.pop("negative_prompt", None); kwargs.pop("image", None)
             image = pipe(**kwargs).images[0]
         out_path.parent.mkdir(parents=True, exist_ok=True)
         image.save(out_path)
@@ -515,6 +610,14 @@ class KokoroTTSProvider:
         self.speed = speed
         self._pipe = None
 
+    def unload(self):
+        self._pipe = None
+        try:
+            import gc as _gc
+            _gc.collect()
+        except Exception:
+            pass
+
     def synthesize(self, text: str, out_path: Path) -> dict:
         try:
             import soundfile as sf
@@ -526,7 +629,19 @@ class KokoroTTSProvider:
             ) from e
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         if self._pipe is None:
-            self._pipe = KPipeline(lang_code=self.lang_code)
+            # kokoro defaults to CUDA-else-CPU: force MPS on Apple Silicon
+            # (AudioLM device param exists in kokoro>=0.9; fall back gracefully).
+            _dev = None
+            try:
+                import torch as _t
+                if getattr(_t.backends, "mps", None) is not None and _t.backends.mps.is_available():
+                    _dev = "mps"
+            except Exception:
+                _dev = None
+            try:
+                self._pipe = KPipeline(lang_code=self.lang_code, device=_dev) if _dev else KPipeline(lang_code=self.lang_code)
+            except TypeError:
+                self._pipe = KPipeline(lang_code=self.lang_code)
         pipe = self._pipe
         out_path.parent.mkdir(parents=True, exist_ok=True)
         chunks = []
@@ -564,6 +679,9 @@ class ScriptAlignedSTT:
 
 class MLXWhisperSTT:
     id = "mlx-whisper"
+    # mlx-whisper's default repo is whisper-TINY (fast but sloppy — false QC
+    # flags on names/numbers). The registered large-v3-turbo is what we mean.
+    MODEL_REPO = "mlx-community/whisper-large-v3-turbo"
 
     def transcribe(self, audio_path: Path) -> str:
         return self.transcribe_full(audio_path).get("text", "")
@@ -573,6 +691,7 @@ class MLXWhisperSTT:
             import mlx_whisper  # noqa
         except ImportError as e:
             raise ProviderUnavailable("mlx-whisper not installed (optional extra).") from e
+        kwargs.setdefault("path_or_hf_repo", os.environ.get("STUDIO_WHISPER_MODEL", self.MODEL_REPO))
         return mlx_whisper.transcribe(str(audio_path), **kwargs)
 
 
@@ -581,10 +700,81 @@ class MLXWhisperSTT:
 # using the channel style bible. Uses the selected brain when one is live;
 # falls back to a deterministic style suffix. Never raises.
 # --------------------------------------------------------------------------
+def canonical_style_text(style_bible: str) -> str:
+    """Positive-only canonical style text. Drops exclusion clauses
+    ('Never use anime…', 'Avoid …') — in a positive prompt those tokens
+    ATTRACT the forbidden styles. Capped to ~32 words for prompt weight."""
+    text = " ".join(str(style_bible or "").split())
+    if not text:
+        return ("2D graphic novel dark comic illustration, bold ink outlines, "
+                "limited palette of deep blues and teals with warm amber accents, halftone shading")
+    clauses = []
+    for part in text.replace(";", ".").split("."):
+        kept = []
+        excluding = False
+        for seg in part.split(","):
+            seg = seg.strip()
+            low = seg.lower()
+            if low.startswith(("never", "avoid", "no ", "not ", "don't", "do not")):
+                excluding = True  # drop this and following list items in the clause
+                continue
+            if seg and not excluding:
+                kept.append(seg)
+        if kept:
+            clauses.append(", ".join(kept))
+    out = ", ".join(clauses) if clauses else text
+    words = out.split()
+    if len(words) > 32:
+        out = " ".join(words[:32])
+    return out
+
+
+def extract_character_bible(scenes: list[dict], llm) -> list[dict]:
+    """One LLM pass over the script -> [{name, descriptor}] with VERBATIM
+    appearance descriptors. These exact strings are injected into every
+    relevant image prompt (identity comes from identical text + locked
+    seed + reference sheet, not from hoping the model paraphrases kindly).
+    Never raises; [] on any failure."""
+    if llm is None or isinstance(llm, TemplateLLM) or not scenes:
+        return []
+    joined = "\n".join(f"{i}: {s.get('narration', '')[:240]}" for i, s in enumerate(scenes[:60]))
+    prompt = ("Extract the recurring characters from this narration. Return ONLY a JSON list: "
+              '[{"name": "short name", "descriptor": "exact appearance in <=25 words: age, hair, outfit, distinguishing features"}]. '
+              "Only characters appearing in 3+ scenes. If none, return [].\n" + joined)
+    try:
+        if hasattr(llm, "generate_text"):
+            out = llm.generate_text(prompt, max_tokens=1024)
+        else:
+            if not hasattr(llm, "_picked_model"):
+                llm._picked_model = llm.pick_free_text_model()
+            m = llm._picked_model
+            out = llm.complete(m["id"], [{"role": "user", "content": prompt}], pricing=m["pricing"])
+        import json as _json
+        s0, e0 = out.find("["), out.rfind("]")
+        data = _json.loads(out[s0:e0 + 1])
+        bible = []
+        for item in data[:8]:
+            name = " ".join(str(item.get("name", "")).split())[:40]
+            desc = " ".join(str(item.get("descriptor", "")).split())[:220]
+            if name and len(desc) >= 15:
+                bible.append({"name": name, "descriptor": desc})
+        return bible
+    except Exception:
+        return []
+
+
+def scene_seed(video_id: str, scene_index: int, matched_character: str | None, variation: int = 0) -> int:
+    """Seed lock: same character in the same video shares a base seed
+    (faces re-roll far less), varied deterministically per scene/variation.
+    Replaces hash-of-full-prompt seeding."""
+    base = stable_seed(f"{video_id}|{matched_character or 'scene'}")
+    return (base + scene_index * 7919 + variation * 1000003) & 0x7FFFFFFF
+
+
 def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
     base_suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
                    "limited palette of deep blues and teals with warm amber accents, halftone shading, "
-                   "wide cinematic composition with breathing room, no text, no watermark")
+                   "wide cinematic composition with breathing room, no text, no letters, no signs, no numbers, no writing anywhere, no watermark")
     if style_bible:
         base_suffix += f", style: {style_bible}"
     if llm is None or isinstance(llm, TemplateLLM):
@@ -611,25 +801,59 @@ def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
     return brief + base_suffix, "template-suffix (brain unavailable)"
 
 
-def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str = "") -> dict[int, str]:
+def _enforce_prompt_identity(prompts: dict, canon_style: str, characters: list) -> dict:
+    """Append the canonical style prefix to any prompt missing it, and the
+    verbatim character descriptor to any prompt mentioning that character.
+    Deterministic — no reliance on the LLM complying."""
+    out = {}
+    for idx, prompt in prompts.items():
+        p = str(prompt)
+        added = []
+        key_words = [w for w in canon_style.replace(",", " ").split() if len(w) > 4][:4]
+        if key_words and sum(1 for w in key_words if w.lower() in p.lower()) < 2:
+            added.append(canon_style)
+        for c in characters or []:
+            name = str(c.get("name", "")).strip()
+            desc = str(c.get("descriptor", "")).strip()
+            if name and desc and name.split()[0].lower() in p.lower() and desc[:40].lower() not in p.lower():
+                added.append(desc)
+        if added:
+            p = p.rstrip(", ") + ", " + ", ".join(added) + ", no text, no letters, no signs, no numbers, no writing anywhere, no watermark"
+        out[idx] = p[:600]
+    return out
+
+
+def matched_character(prompt: str, narration: str, characters: list) -> str | None:
+    text = f"{prompt} {narration}".lower()
+    for c in characters or []:
+        name = str(c.get("name", "")).strip().lower()
+        if name and name.split()[0] in text:
+            return str(c.get("name"))
+    return None
+
+
+def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str = "", characters=None) -> dict[int, str]:
     """Batch prompt-engineering: ONE brain call for all scenes (was: one call
     + reload per scene). Returns {index: prompt}; missing -> template suffix.
-    A channel style bible REPLACES the house style (never concatenated)."""
-    if style_bible:
-        suffix = f", {style_bible}, no text, no watermark"
-    else:
-        suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
-                  "limited palette of deep blues and teals with warm amber accents, halftone shading, "
-                  "wide cinematic composition with breathing room, no text, no watermark")
+    The style text is canonicalized (positive-only, capped) and ENFORCED on
+    every output prompt; character descriptors from the bible are injected
+    verbatim whenever the character is mentioned — this is what stops
+    panel-to-panel face/style drift."""
+    _canon = canonical_style_text(style_bible)
+    suffix = f", {_canon}, no text, no letters, no signs, no numbers, no writing anywhere, no watermark"
     fallback = {i: b + suffix for i, b in enumerate(briefs)}
     if llm is None or isinstance(llm, TemplateLLM) or not briefs:
         return fallback
     listing = "\n".join(f"{i}: {b}" for i, b in enumerate(briefs))
     prompt = (f"You are a prompt engineer for an image model. For each numbered scene brief, "
-              f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style, no text in image). "
+              f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style). "
+              f"NEVER depict readable text, letters, signs, numbers, labels or writing of any kind — "
+              f"screens and displays show abstract glowing patterns only. "
               f"Recurring characters/places MUST be described with identical wording in every prompt. "
               f"Wide compositions with breathing room; keep the bottom of frame clear for captions. "
-              f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}."
+              + ("Characters (use these EXACT descriptors verbatim whenever they appear):\n"
+                 + "\n".join(f"- {c.get('name')}: {c.get('descriptor')}" for c in (characters or [])) + "\n" if characters else "")
+              + f"Style bible: {_canon}."
               + (f"\nVideo context: {context}" if context else "") + f"\n{listing}\n"
               'Return ONLY a JSON object mapping index-as-string to prompt, e.g. {"0": "...", "1": "..."}.')
     try:
@@ -651,22 +875,25 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str
                     result[idx] = str(v)[:400]
             except Exception:
                 continue
-        return result
+        return _enforce_prompt_identity(result, _canon, characters or [])
     except Exception:
-        return fallback
+        return _enforce_prompt_identity(fallback, _canon, characters or [])
 
 
 # --------------------------------------------------------------------------
 # Upscalers (small-gen -> target resolution)
 # --------------------------------------------------------------------------
 class LanczosUpscaler:
-    id = "lanczos"
+    id = "lanczos-sharpened"
 
     def upscale(self, image_path: Path, target_w: int, target_h: int, out_path: Path) -> Path:
-        from PIL import Image
+        from PIL import Image, ImageFilter
         img = Image.open(image_path).convert("RGB")
         if img.size != (target_w, target_h):
             img = img.resize((target_w, target_h), Image.LANCZOS)
+            # mild unsharp: restores edge bite Lanczos + YouTube re-encode steal,
+            # without the waxy face hallucination of photoreal ESRGAN on painterly art
+            img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=65, threshold=3))
         out_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(out_path, "PNG")
         return out_path
@@ -742,6 +969,75 @@ def _llm_cached(key: str, factory):
     if key not in _LLM_SINGLETONS:
         _LLM_SINGLETONS[key] = factory()
     return _LLM_SINGLETONS[key]
+
+
+_RAM_CACHE: dict = {}
+
+
+def _total_ram_gb_cached() -> float:
+    if "gb" not in _RAM_CACHE:
+        gb = 0.0
+        try:
+            import subprocess as _sp
+            out = _sp.run(["/usr/sbin/sysctl" if os.path.exists("/usr/sbin/sysctl") else "sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=10).stdout.strip()
+            gb = int(out) / (1024 ** 3)
+        except Exception:
+            gb = 0.0
+        _RAM_CACHE["gb"] = gb
+    return _RAM_CACHE["gb"]
+
+
+def unload_llm_singletons() -> None:
+    """Release every cached MLX LLM before the image stage (RAM budget)."""
+    for inst in list(_LLM_SINGLETONS.values()):
+        try:
+            inst.unload()
+        except Exception:
+            pass
+
+
+def unload_image_singleton() -> None:
+    """Release the diffusion pipeline (FLUX ~16GB) — stage-exclusive loading."""
+    global _DIFFUSERS_SINGLETON
+    if _DIFFUSERS_SINGLETON is not None:
+        try:
+            _DIFFUSERS_SINGLETON.unload()
+        except Exception:
+            pass
+        _DIFFUSERS_SINGLETON = None
+
+
+def unload_tts_singletons() -> None:
+    """Release Kokoro pipelines (brand-keyed cache + default singleton)."""
+    global _KOKORO_SINGLETON
+    for key in [k for k in _LLM_SINGLETONS if str(k).startswith("kokoro:")]:
+        try:
+            _LLM_SINGLETONS[key].unload()
+        except Exception:
+            pass
+        _LLM_SINGLETONS.pop(key, None)
+    if _KOKORO_SINGLETON is not None:
+        try:
+            _KOKORO_SINGLETON.unload()
+        except Exception:
+            pass
+        _KOKORO_SINGLETON = None
+
+
+def free_heavy_models(except_kind: str | None = None) -> None:
+    """Stage-exclusive RAM budget: at most ONE heavy model resident at a time.
+    except_kind: 'llm' | 'image' | 'tts' | None (free everything)."""
+    if except_kind != "llm":
+        unload_llm_singletons()
+    if except_kind != "image":
+        unload_image_singleton()
+    if except_kind != "tts":
+        unload_tts_singletons()
+    try:
+        import mlx.core as _mx
+        _mx.clear_cache()
+    except Exception:
+        pass
 
 
 def get_image_provider(store=None) -> object:
@@ -843,10 +1139,20 @@ def get_llm_provider(strict_free: bool = True, store=None):
     have_key = _or_connected(store) and _installed("httpx")
     if boost == "cloud" and have_key:
         return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
-    if _bench_ok(store, "mlx-qwen3-8b-4bit"):
-        return _llm_cached("mlx:8b", lambda: MLXLLMProvider("mlx-community/Qwen3-8B-4bit"))
-    if _bench_ok(store, "mlx-qwen3-4b-4bit"):
-        return _llm_cached("mlx:4b", lambda: MLXLLMProvider("mlx-community/Qwen3-4B-4bit"))
+    # Tier-aware local default: best benchmarked model that FITS this Mac's
+    # RAM (order: 30B-A3B -> 14B -> 8B -> 4B). Benchmark-gated: a model is
+    # only ever selected after it proved itself on THIS machine.
+    _ram = _total_ram_gb_cached()
+    from .tiers import MODELS_BY_ID as _MBI
+    # Your stack: Gemma-4-12B universal default; Qwen3-30B-A3B on Studio (48GB+) only.
+    _chain = ("mlx-qwen3-30b-a3b-4bit", "mlx-gemma-4-12b-4bit", "mlx-qwen3-14b-4bit", "mlx-qwen3-8b-4bit", "mlx-qwen3-4b-4bit") \
+        if _ram >= 40 else ("mlx-gemma-4-12b-4bit", "mlx-qwen3-14b-4bit", "mlx-qwen3-8b-4bit", "mlx-qwen3-4b-4bit")
+    for _mid in _chain:
+        _spec = _MBI.get(_mid) or {}
+        if _ram and _spec.get("min_ram_gb", 0) > _ram:
+            continue
+        if _bench_ok(store, _mid):
+            return _llm_cached(f"mlx:{_mid}", lambda mid=_mid: MLXLLMProvider(_MBI[mid]["hf_repo"]))
     if boost != "local" and have_key:
         return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     if _installed("mlx_lm"):

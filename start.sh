@@ -4,10 +4,10 @@ set -uo pipefail
 cd "$(dirname "$0")"
 URL="http://127.0.0.1:8765"
 
-if curl -s --max-time 2 "$URL/api/health" >/dev/null 2>&1; then
-  echo "YoVideo Maker is already running at $URL"
+if curl -s --max-time 2 "$URL/api/health" >/dev/null 2>&1 || launchctl list 2>/dev/null | grep -q "com.yovideo.studio"; then
+  echo "YoVideo Maker is already running at $URL (background service keeps schedules alive)"
   command -v open >/dev/null 2>&1 && open "$URL"
-  echo "To restart it:  ./stop.sh && ./start.sh"
+  echo "Service status: ./service.sh status · Restart: ./service.sh restart · Stop the service: ./stop.sh"
   exit 0
 fi
 

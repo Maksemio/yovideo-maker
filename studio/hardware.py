@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import os
 import subprocess
 from dataclasses import dataclass, asdict
 
@@ -34,7 +35,7 @@ class HardwareProfile:
 
 def _sysctl(key: str) -> str | None:
     try:
-        out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5)
+        out = subprocess.run(["/usr/sbin/sysctl" if os.path.exists("/usr/sbin/sysctl") else "sysctl", "-n", key], capture_output=True, text=True, timeout=5)
         return out.stdout.strip() or None
     except Exception:
         return None

@@ -27,7 +27,8 @@ def bench_llm() -> dict:
     from .hardware import probe as _probe_tier_ram
     from .providers import MLXLLMProvider
     _ram = _probe_tier_ram().total_ram_gb
-    _default = "mlx-community/Qwen3-4B-4bit" if _ram < 20 else "mlx-community/Qwen3-8B-4bit"
+    _default = ("mlx-community/Qwen3-30B-A3B-4bit" if _ram >= 40
+                else "mlx-community/gemma-4-12B-it-4bit")
     repo = os.environ.get("STUDIO_LLM_MODEL_ID", _default)
     p = MLXLLMProvider(model_id=repo)
     t0 = time.time()
@@ -38,7 +39,10 @@ def bench_llm() -> dict:
     gen_sec = round(time.time() - t0, 1)
     words = len(text.split())
     clean = text.replace("<think>", "").split("</think>")[-1].strip()
-    return {"model_id": "mlx-qwen3-4b-4bit" if "4B" in repo else "mlx-qwen3-8b-4bit", "kind": "llm", "ok": bool(text.strip()),
+    from .tiers import MODELS_BY_ID as _MBI
+    _mid = next((k for k, v in _MBI.items() if v.get("hf_repo") == repo),
+                "mlx-qwen3-4b-4bit" if "4B" in repo else "mlx-qwen3-8b-4bit")
+    return {"model_id": _mid, "kind": "llm", "ok": bool(text.strip()),
             "metrics": {"load_sec_cache_warm": load_sec, "gen128_sec": gen_sec,
                         "words_out": words, "word": clean[:200], "rss_gb": _rss_gb()}}
 
