@@ -125,10 +125,24 @@ function JobRow({ j, onEdit, onRetry, onCancel, now, live }: { j: AnyObj; onEdit
         {j.state === 'running' && stale > 90 ? ` · last update ${fmtDur(stale)} ago` : ''}
         {j.error ? ` · ${j.error}` : ''}
       </div>
+      {(cp.degraded_reasons || []).length > 0 && (
+        <div className="muted small" style={{ color: 'var(--bad, #e74c3c)' }}>⚠ downgrades: {(cp.degraded_reasons || []).join('; ')}</div>
+      )}
       {pct != null && (
         <div style={{ marginTop: 6 }}>
           <Progress value={pct} />
-          <div className="muted small">{done}/{total} scenes · {pct}%</div>
+          <div className="muted small">{done}/{total} panels · {pct}%</div>
+        </div>
+      )}
+      {(cp.video_id && (cp.scene_assets?.length || prog.images_total)) && (
+        <div className="theater" aria-label="Panels produced so far">
+          {(cp.scene_assets || []).slice(0, 18).map((a: any) => (
+            <img key={a.index} src={`/media/${cp.video_id}/scene_${a.index}.png`} alt={`panel ${a.index + 1}`} loading="lazy" />
+          ))}
+          {Array.from({ length: Math.max(0, Math.min(18, (prog.images_total || 0) - (cp.scene_assets?.length || 0))) }).map((_, i) => (
+            <div key={`ph-${i}`} className="skeleton theater-ph" />
+          ))}
+          {(cp.scene_assets?.length || 0) > 18 && <span className="muted small">+{(cp.scene_assets.length - 18)} more panels…</span>}
         </div>
       )}
       <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
@@ -509,7 +523,10 @@ function AutoStatusCard({ go, now }: any) {
 
 function ActivityFeed() {
   const [events, setEvents] = useState<any[]>([]);
-  useEffect(() => { get('/api/activity?limit=30').then(setEvents).catch(() => {}); }, []);
+  useEffect(() => {
+    const f = () => get('/api/activity?limit=30').then(setEvents).catch(() => {});
+    f(); const iv = setInterval(f, 15000); return () => clearInterval(iv);
+  }, []);
   return (
     <div className="panel"><h2>Activity</h2>
       {events.length === 0 && <p className="muted small">Nothing yet — productions, publishes, failures and autopilot cycles will appear here.</p>}
@@ -578,7 +595,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   const existing = channels.find((c: any) => c.id === channelId) || channels[0];
   const [form, setForm] = useState<any>({
     name: existing?.name || '', niche: existing?.niche || 'Psychological mystery & dark sci-fi stories', language: existing?.language || 'en',
-    resolution: existing?.brand_json?.output_resolution || '1280x720',
+    resolution: existing?.brand_json?.output_resolution || '1920x1080',
     visual_style: existing?.brand_json?.visual_style || '2D graphic novel dark comic illustration, bold ink outlines, deep blues/teals with amber accents, halftone shading, wide cinematic compositions', voice: existing?.brand_json?.voice || '',
     palette: existing?.brand_json?.palette || '',
     autopilot: false, autoupload: true, visibility: 'private', strict: true,
@@ -712,7 +729,7 @@ function Studio({ channelId, go }: any) {
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [estMin, setEstMin] = useState(5);
-  const [estRes, setEstRes] = useState('1280x720');
+  const [estRes, setEstRes] = useState('1920x1080');
   const [est, setEst] = useState<any>(null);
   useEffect(() => {
     const t = setTimeout(() => {
@@ -730,7 +747,7 @@ function Studio({ channelId, go }: any) {
         const f = new FormData(e.currentTarget as HTMLFormElement);
         try {
           const r = await post('/api/produce', { topic: f.get('topic'), niche: f.get('niche') || null, channel_id: channelId || null,
-            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '1280x720'),
+            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '1920x1080'),
             force: f.get('force') === 'on',
             captions: { mode: String(f.get('caption_mode') || 'burned'), preset: String(f.get('caption_preset') || 'classic') },
             music: { mood: String(f.get('music_mood') || 'calm'), mode: String(f.get('music_mood') || 'calm') === 'off' ? 'off' : 'generated' },
@@ -743,7 +760,7 @@ function Studio({ channelId, go }: any) {
         <label className="fl">Niche<input name="niche" placeholder="science explained" /></label>
         <label className="fl">Length (minutes)<input name="minutes" type="number" step="0.5" min="0.5" defaultValue={5} onChange={e => setEstMin(parseFloat(e.target.value) || 5)} /></label>
         <label className="fl">Output resolution
-          <select name="resolution" defaultValue="1280x720" onChange={e => setEstRes(e.target.value)}>
+          <select name="resolution" defaultValue="1920x1080" onChange={e => setEstRes(e.target.value)}>
             <option value="1280x720">720p</option><option value="1920x1080">1080p</option>
             <option value="2560x1440">1440p</option><option value="3840x2160">4K</option>
           </select></label>
@@ -1002,7 +1019,7 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
 
       <div className="panel" style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
         <label className="fl check" style={{ fontSize: 16 }}>
-          <input type="checkbox" checked={features.AUTOPILOT_ENABLED === '1'} onChange={e => setFeature('AUTOPILOT_ENABLED', e.target.checked ? '1' : '0')} />
+          <input type="checkbox" checked={features.AUTOPILOT_ENABLED === '1'} onChange={async e => { await setFeature('AUTOPILOT_ENABLED', e.target.checked ? '1' : '0'); load(); }} />
           <strong>Autopilot {features.AUTOPILOT_ENABLED === '1' ? 'ON' : 'OFF'}</strong>
         </label>
         <span className="muted small">
@@ -1015,6 +1032,16 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
         </span>
       </div>
       <p className="muted small">Want it now instead of waiting for the schedule? Use <strong>▶ Do it now</strong> on the cycle card below — one place, same full run.</p>
+      {status?.scheduler && (
+        <p className="muted small">
+          ⏱ Scheduler: {status.scheduler.thread_alive ? <strong style={{ color: 'var(--ok, #2ecc71)' }}>alive</strong> : <strong style={{ color: 'var(--bad, #e74c3c)' }}>NOT RUNNING</strong>}
+          {status.scheduler.last_tick_at ? ` · last tick ${fmtDate(status.scheduler.last_tick_at)}` : ' · no tick yet'}
+          {` · ${status.scheduler.ticks || 0} tick(s)`}
+          {status.scheduler.note ? ` · ${status.scheduler.note}` : ''}
+          {status.scheduler.last_error ? ` · last error: ${status.scheduler.last_error}` : ''}
+          {' '}· Autopilot runs while YoVideo Maker is running (background service keeps it alive — see Settings → Advanced).
+        </p>
+      )}
       {msg && <p className="muted small">{msg}</p>}
 
       {runningJob && (
@@ -1043,11 +1070,11 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
             : `${cfg.interval_days || 2} day(s) at ${hourVal.padStart(2, '0')}:${minVal.padStart(2, '0')}`;
           const saveCycle = async (patchCfg: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
             await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config: { ...(cyc?.config || {}), ...patchCfg }, enabled });
-            await load(); toast('Schedule saved');
+            await load(); refresh(); toast('Schedule saved');
           };
           const saveFull = async (config: any, enabled = cyc ? !!cyc.enabled : features.AUTOPILOT_ENABLED === '1') => {
             await post('/api/schedules', { channel_id: channelId || null, kind: 'cycle', config, enabled });
-            await load(); toast('Schedule saved — it applies from the next cycle');
+            await load(); refresh(); toast('Schedule saved — applies immediately');
           };
           const applyFreq = (v: string) => {
             const base = { hour: parseInt(hourVal), minute: parseInt(minVal) };
@@ -1175,6 +1202,7 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
 function Library({ videos, refresh }: any) {
   const [pubs, setPubs] = useState<Record<string, any>>({});
   const [detail, setDetail] = useState<any>(null);
+  const [playingId, setPlayingId] = useState<string | null>(null);
   useEffect(() => {
     get('/api/publish-records').then((rs: any[]) => {
       const m: any = {}; rs.forEach(r => { if (!m[r.video_id]) m[r.video_id] = r; }); setPubs(m);
@@ -1194,6 +1222,12 @@ function Library({ videos, refresh }: any) {
           ))}
           <h3>Why it did / didn't pass</h3>
           <p className="small">Fact-check flags: {(detail.metadata?.factcheck?.flags || []).length} · STT mode: {detail.metadata?.stt_verify?.mode || '—'} · Duration check: {detail.metadata?.duration_check ? `${detail.metadata.duration_check.words} words (ratio ${detail.metadata.duration_check.ratio})` : '—'}</p>
+          {(detail.metadata?.degraded_reasons || []).length > 0 && (
+            <p className="small" style={{ color: 'var(--bad, #e74c3c)' }}>⚠ <strong>Quality downgrades during production:</strong> {(detail.metadata.degraded_reasons || []).join('; ')}. In Auto mode a degraded video is <strong>blocked from publishing</strong> (publish_ready = false).</p>
+          )}
+          {pubs[detail.id]?.status === 'simulated' && <p className="small">⚠ <strong>SIMULATED publish</strong> — this video is NOT on YouTube (YouTube not connected, or auto-upload off). Local file only.</p>}
+          {pubs[detail.id]?.status === 'blocked_qc' && <p className="small">⚠ <strong>Publish blocked by QC/fact-check</strong> — see checks above.</p>}
+          {pubs[detail.id] && <p className="small">Publish detail: {pubs[detail.id].status} ({pubs[detail.id].provider}) · category {pubs[detail.id].detail?.category_id || '—'} · custom thumbnail: <strong>{pubs[detail.id].detail?.thumbnail || '—'}</strong>{pubs[detail.id].detail?.thumbnail && !/200/.test(pubs[detail.id].detail.thumbnail) ? ' — YouTube is showing its auto-generated preview instead. Custom thumbnails need a verified channel (Google: phone verification).' : ''}</p>}
           <h3>Publish packaging</h3>
           <p className="small"><strong>Title:</strong> {detail.title || detail.topic}</p>
           {(detail.metadata?.title_options || []).map((t: string, i: number) => <p key={i} className="small muted">alt {i + 1}: {t}</p>)}
@@ -1210,7 +1244,14 @@ function Library({ videos, refresh }: any) {
       <div className="video-grid">
         {videos.map((v: any) => (
           <div className="video-card" key={v.id}>
-            {v.thumbnail_path && <img src={`/media/${v.id}/thumbnail.png`} alt="" />}
+            {v.thumbnail_path && playingId !== v.id && (
+              <button type="button" className="thumb-play" onClick={() => setPlayingId(v.id)} title="Play video" aria-label={`Play ${v.title || v.topic}`}>
+                <img src={`/media/${v.id}/thumbnail.png`} alt="" />
+                <span className="play-badge">▶</span>
+                {v.duration_sec ? <span className="dur-badge">{fmtDur(v.duration_sec)}</span> : ''}
+                {v.quality_score != null && <span className="qc-badge">QC {Math.round(v.quality_score)}</span>}
+              </button>
+            )}
             {(v.metadata?.thumbnails?.length > 1) && (
               <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
                 {v.metadata.thumbnails.map((t: string, i: number) => (
@@ -1223,8 +1264,8 @@ function Library({ videos, refresh }: any) {
             )}
             <h3 style={{ marginTop: 12 }}>{v.title || v.topic}</h3>
             <div className="muted small">{v.status}{v.quality_score != null ? ` · QC ${v.quality_score}` : ''}{v.duration_sec ? ` · ${Math.round(v.duration_sec)}s` : ''}</div>
-            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider}){pubs[v.id].provider === 'simulator' && <span className="badge warn" style={{ marginLeft: 6 }}>SIMULATED — not on YouTube</span>}{pubs[v.id].url ? <> · <a href={pubs[v.id].url} target="_blank" rel="noopener">watch ↗</a></> : ''}</div>}
-            {v.path && <video controls preload="metadata" src={`/media/${v.id}/final.mp4`} />}
+            {pubs[v.id] && <div className="muted small">publish: {pubs[v.id].status} ({pubs[v.id].provider}){pubs[v.id].provider === 'simulator' && <span className="badge warn" style={{ marginLeft: 6 }}>SIMULATED — not on YouTube</span>}{pubs[v.id].detail?.thumbnail && !/200/.test(pubs[v.id].detail.thumbnail) && <span className="badge warn" style={{ marginLeft: 6 }}>custom thumbnail not applied ({pubs[v.id].detail.thumbnail})</span>}{pubs[v.id].url ? <> · <a href={pubs[v.id].url} target="_blank" rel="noopener">watch ↗</a></> : ''}</div>}
+            {v.path && playingId === v.id && <video controls autoPlay preload="metadata" src={`/media/${v.id}/final.mp4`} />}
             <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
               <button className="btn small" onClick={() => setDetail(v)}>Detail &amp; QC</button>
               {v.path && <a className="btn small" href={`/media/${v.id}/final.mp4`} download>Download MP4</a>}
@@ -1406,14 +1447,18 @@ function MusicLibrary({ channelId, channels, refresh }: any) {
   };
   const setDefault = async (track: string | null) => {
     if (!ch) return;
-    const brand = { ...(ch.brand_json || {}), music: track ? { mode: 'import', track } : { mode: 'generated', mood: 'calm' } };
+    const brand = { ...(ch.brand_json || {}), music: track ? { mode: 'import', track } : { mode: 'auto' } };
     await patch(`/api/channels/${ch.id}`, { brand });
-    toast(track ? `Default music: ${track}` : 'Default music: generated'); refresh();
+    toast(track ? `Default music: ${track}` : 'Music: automatic (rotate library / light bed)'); refresh();
   };
   return (
     <div className="panel form">
       <h2>Music library</h2>
-      <p className="muted small">Generated moods are original synthesis — safe to monetize. Uploaded tracks stay yours: note the licence, we record provenance.</p>
+      <p className="muted small">How music works: drop light background tracks here (e.g. from the YouTube Audio Library) and every video gets a different one, quietly under the narration. No tracks? An ultra-light generated bed is used instead — never a loud loop. Uploaded tracks stay yours: note the licence, we record provenance.</p>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button className="btn small primary" type="button" onClick={() => setDefault(null)}>Automatic: rotate my tracks / light bed</button>
+      </div>
+      <p className="muted small">Current channel music mode: <strong>{ch?.brand_json?.music?.mode || 'auto'}</strong>{ch?.brand_json?.music?.track ? ` · track: ${ch.brand_json.music.track}` : ''}</p>
       <label className="fl">License note for uploads<input value={licenseNote} onChange={e => setLicenseNote(e.target.value)} placeholder="e.g. YouTube Audio Library — title / my own recording" /></label>
       <label className="fl">Add your music<input type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac" onChange={e => { const f = e.target.files?.[0]; if (f) upload(f); }} /></label>
       {tracks.length === 0 && <p className="muted small">No imported tracks yet — generated music is used by default.</p>}
@@ -1437,6 +1482,8 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
   const [ytStatus, setYtStatus] = useState('');
   const [saving, setSaving] = useState(false);
   const [orStatus, setOrStatus] = useState<any>(null);
+  const [svc, setSvc] = useState<any>(null);
+  useEffect(() => { get('/api/service').then(setSvc).catch(() => {}); }, []);
   const [orModels, setOrModels] = useState<any[]>([]);
   const loadOr = useCallback(async () => {
     setOrStatus(await get('/api/openrouter/status').catch(() => null));
@@ -1469,7 +1516,7 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
           const prevBrand = ch?.brand_json || {};
           const brand = { ...prevBrand, visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette'),
                    captions: { mode: f.get('caption_mode'), preset: f.get('caption_preset') },
-                   music: { mood: f.get('music_mood'), mode: f.get('music_mood') === 'off' ? 'off' : 'generated' } };
+                   music: { mood: f.get('music_mood'), mode: f.get('music_mood') === 'auto' ? 'auto' : (f.get('music_mood') === 'off' ? 'off' : 'generated') } };
           let target = ch;
           if (!target) {
             // No channel exists yet (fresh install / wizard skipped): create one instead of silently doing nothing.
@@ -1504,7 +1551,8 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
             <option value="classic">Classic box</option><option value="pop">Bold pop</option><option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option>
           </select></label>
         <label className="fl">Music mood (channel default)
-          <select name="music_mood" defaultValue={ch?.brand_json?.music?.mood || 'calm'}>
+          <select name="music_mood" defaultValue={ch?.brand_json?.music?.mode === 'auto' || !ch?.brand_json?.music?.mode ? 'auto' : (ch?.brand_json?.music?.mood || 'calm')}>
+            <option value="auto">Automatic — rotate my library / light bed</option>
             <option value="calm">Calm</option><option value="upbeat">Upbeat</option><option value="cinematic">Cinematic</option>
             <option value="corporate">Corporate</option><option value="lofi">Lo-fi</option><option value="dark">Dark / Tension</option><option value="inspirational">Inspirational</option><option value="off">No music</option>
           </select></label>
@@ -1585,6 +1633,15 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
         <h2>Setup</h2>
         <p className="muted small">The wizard only appears on first run. Re-run it any time to redo channel, models, brand, or autonomy.</p>
         <button className="btn" type="button" onClick={() => go?.('wizard')}><Wand2 size={15} /> Run setup wizard again</button>
+      </div>
+
+      <div className="panel form">
+        <h2>Background service — schedules that actually fire</h2>
+        <p className="muted small">Schedules only run while YoVideo Maker is running. The macOS background service (launchd) starts it at login and restarts it automatically, so terminal-closed still means videos get made.</p>
+        <p className="small">{svc ? (svc.launchd_loaded
+          ? <>✅ Background service <strong>loaded</strong>{svc.running ? ' and running' : ''} — schedules are always-on.</>
+          : <>⚠ Background service <strong>not installed</strong> — schedules die when you close the terminal / restart the Mac.</>) : 'Checking…'}</p>
+        <p className="muted small">Run in Terminal: <code>./service.sh install</code> · status: <code>./service.sh status</code> · remove: <code>./service.sh uninstall</code></p>
       </div>
 
       <MusicLibrary channelId={channelId} channels={channels} refresh={refresh} />
