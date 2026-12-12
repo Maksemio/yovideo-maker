@@ -1011,16 +1011,10 @@ function Autopilot({ features, setFeature, refresh, channelId, jobs, now, liveJo
             : 'Turn on to let the studio run itself.'}
         </span>
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn primary" onClick={async () => {
-            await post('/api/autopilot/tick', { force: true });
-            setMsg('Running all steps now (research → production → review) — cards below update live…');
-            toast('All steps started — watch the cards');
-            for (let i = 0; i < 6; i++) { await new Promise(r => setTimeout(r, 5000)); load(); }
-            setMsg('');
-          }}><Play size={15} /> Do all steps now</button>
           <button className="btn danger" onClick={async () => { if (confirm('Emergency-stop Autopilot? Running productions are cancelled too.')) { await post('/api/autopilot/emergency-stop'); toast('Autopilot stopped', 'info'); refresh(); load(); } }}><OctagonX size={15} /> Emergency stop</button>
         </span>
       </div>
+      <p className="muted small">Want it now instead of waiting for the schedule? Use <strong>▶ Do it now</strong> on the cycle card below — one place, same full run.</p>
       {msg && <p className="muted small">{msg}</p>}
 
       {runningJob && (
