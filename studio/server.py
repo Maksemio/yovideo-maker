@@ -29,9 +29,9 @@ BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
 logger = logging.getLogger("yovideo.server")
 store = Store()
-_n_recovered = store.recover_interrupted()
-if _n_recovered:
-    logger.info("recovered %d interrupted job(s) to queued", _n_recovered)
+_recovered_ids = store.recover_interrupted()
+if _recovered_ids:
+    logger.info("recovered %d interrupted job(s) to queued", len(_recovered_ids))
 pipeline = ProductionPipeline(store, store.data_dir)
 _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
@@ -300,11 +300,14 @@ def _run_job(job_id: str):
 
 
 def _dispatch_queued():
-    """Actually RUN recovered queued jobs (startup recovery previously only
-    flipped state; nothing dispatched them — stranded forever)."""
-    for j in store.list_jobs(limit=200):
-        if j["state"] in ("queued",):
-            threading.Thread(target=_run_job, args=(j["id"],), daemon=True).start()
+    """Resume ONLY crash-recovered jobs (max 1) at boot. Other queued jobs
+    stay queued until the scheduler/manual retry picks them — boot must
+    never auto-start a backlog of generations (GPU 100% surprise)."""
+    for jid in (_recovered_ids or [])[:1]:
+        j = store.get_job(jid)
+        if j and j["state"] == "queued":
+            threading.Thread(target=_run_job, args=(jid,), daemon=True).start()
+            logger.info("resuming interrupted job %s", jid)
 
 
 _dispatch_queued()
@@ -721,23 +724,33 @@ def emergency_stop(request: Request):
         logger.exception("emergency-stop schedule sync failed")
     cancelled = 0
     for j in store.list_jobs(limit=200):
-        if j["state"] == "running":
+        if j["state"] in ("running", "queued"):
             store.update_job(j["id"], state="cancelled", error="emergency stop")
             cancelled += 1
-    store.log_event("emergency_stop", f"Emergency stop — cancelled {cancelled} running job(s)", actor="user")
+    store.log_event("emergency_stop", f"Emergency stop — cancelled {cancelled} running/queued job(s)", actor="user")
     return {"autopilot": "stopped", "cancelled_running": cancelled}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job(job_id: str, request: Request):
+    """Cancel means STOP: cancel this job AND every other queued job for the
+    channel (a backlog must never keep the GPU busy right after cancelling).
+    The running pipeline notices at its next checkpoint (≤1 image / 1 chunk)."""
     _check_token(request)
     j = store.get_job(job_id)
     if not j:
         raise HTTPException(404, "job not found")
     store.update_job(job_id, state="cancelled", error="cancelled by user")
-    store.log_event("job_cancelled", f"Job cancelled: {(j.get('payload') or {}).get('topic', job_id)}",
+    cleared = 0
+    for other in store.list_jobs(limit=200):
+        if other["id"] != job_id and other.get("channel_id") == j.get("channel_id") and other["state"] == "queued":
+            store.update_job(other["id"], state="cancelled", error="cancelled by user (queue cleared)")
+            cleared += 1
+    store.log_event("job_cancelled",
+                    f"Job cancelled: {(j.get('payload') or {}).get('topic', job_id)}"
+                    + (f" (+{cleared} queued cleared)" if cleared else ""),
                     channel_id=j.get("channel_id"), job_id=job_id, actor="user")
-    return {"ok": True, "state": "cancelled"}
+    return {"ok": True, "state": "cancelled", "queued_cleared": cleared}
 
 
 # ---- analytics / experiments --------------------------------------------

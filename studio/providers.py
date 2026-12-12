@@ -917,20 +917,23 @@ class RealESRGANUpscaler:
             from realesrgan import RealESRGANer
         except Exception:
             return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
-        weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus.pth"
-        if not weights.exists():
-            import urllib.request
-            weights.parent.mkdir(parents=True, exist_ok=True)
-            urllib.request.urlretrieve(
-                "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth", weights)
-        device = "mps" if torch.backends.mps.is_available() else "cpu"
-        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
-        up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=0,
-                          half=True, device=device)
-        _, out = up.enhance(str(image_path), outscale=target_w / max(1, _pil_image_size(image_path)[0]))
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out.save(out_path)
-        return out_path
+        try:
+            weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus_anime.pth"
+            if not weights.exists():
+                import urllib.request
+                weights.parent.mkdir(parents=True, exist_ok=True)
+                urllib.request.urlretrieve(
+                    "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/RealESRGAN_x4plus_anime.pth", weights)
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
+            up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=256,
+                              half=True, device=device)
+            _, out = up.enhance(str(image_path), outscale=target_w / max(1, _pil_image_size(image_path)[0]))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out.save(out_path)
+            return out_path
+        except Exception:
+            return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
 
 
 def get_upscaler() -> object:

@@ -62,12 +62,52 @@ def _bitrate(height: int) -> str:
     return "8M"
 
 
-def encoder_args(encoder: str, height: int) -> list[str]:
+def encoder_args(encoder: str, height: int, quality: str = "final") -> list[str]:
+    """quality='segment' = near-lossless intermediates (survive re-encode);
+    'final' = delivery encode."""
     if encoder == "h264_videotoolbox":
         br = _bitrate(height)
+        if quality == "segment":
+            br = br[:-1] + "M" if br.endswith("M") else br
+            br = f"{int(br[:-1]) * 2}M"
+        elif height >= 1440:
+            br = "18M"
         return ["-c:v", "h264_videotoolbox", "-b:v", br, "-maxrate", br, "-bufsize", str(int(br[:-1]) * 2) + "M",
                 "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
+    crf = "10" if quality == "segment" else "17"
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p"]
+
+
+XFADE_DUR = 0.5
+
+
+def zoompan_filter(idx: int, seg_dur: float, width: int, height: int, fps: int = 30) -> str:
+    """Ken Burns: 4% slow zoom over the segment, alternating direction by
+    panel parity, pre-scaled to 3840 wide (jitter-free). Returns filter tail
+    starting from the still-input label [0:v]."""
+    frames = max(1, int(round(seg_dur * fps)))
+    if idx % 2 == 0:  # zoom in 1.00 -> 1.04
+        z = f"1+0.04*on/{frames}"
+    else:             # zoom out 1.04 -> 1.00
+        z = f"1.04-0.04*on/{frames}"
+    return (f"[0:v]scale=3840:-2,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d={frames}:s={width}x{height}:fps={fps},format=yuv420p")
+
+
+def xfade_offsets(durations: list[float], fade: float = XFADE_DUR) -> list[float]:
+    """xfade offsets for segment durations where every segment after the
+    first carries a +fade head extension. Total output = sum(narration durs)."""
+    offsets = []
+    acc = 0.0
+    for i, d in enumerate(durations):
+        if i == 0:
+            acc = d
+        else:
+            offsets.append(round(acc - fade, 3))
+            acc = acc + (d + fade) - fade  # = acc + d … (kept explicit)
+            acc = acc  # output length so far after this xfade
+            acc = sum(durations[:i + 1])
+    return offsets
 
 
 # --------------------------------------------------------------- captions -
@@ -132,6 +172,10 @@ CAPTION_PRESETS = {
     "lower_third": {"pill": True, "stroke": 0, "uppercase": False, "highlight_last": False},
     "karaoke": {"pill": True, "stroke": 0, "uppercase": True, "highlight_last": True},
     "cinematic": {"pill": False, "stroke": 2, "uppercase": False, "highlight_last": False, "letterbox": True},
+    # 2K cinema subtitles: minimalist pill (50% black), no pop/highlight,
+    # MarginV-equivalent bottom = 5.2% of frame height (75px @1440p)
+    "cinematic-2k": {"pill": True, "pill_alpha": 128, "stroke": 0, "uppercase": False,
+                     "highlight_last": False, "bottom_frac": 0.052, "font_size_frac": 0.038, "shadow": 2},
 }
 
 
@@ -150,7 +194,7 @@ def caption_png(text: str, out_path: Path, width: int, height: int, style: dict 
         text = text.upper()
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    fsize = int(merged.get("font_size") or max(24, height // 20))
+    fsize = int(merged.get("font_size") or (height * float(merged["font_size_frac"]) if merged.get("font_size_frac") else max(24, height // 20)))
     if merged.get("font_size_scale"):
         fsize = int(fsize * float(merged["font_size_scale"]))
     font = caption_font(fsize)
@@ -165,12 +209,13 @@ def caption_png(text: str, out_path: Path, width: int, height: int, style: dict 
         texts_w.append(bb[2] - bb[0])
     box_w = min(width - 2 * pad_x, (max(texts_w) if texts_w else 0) + pad_x * 2)
     box_h = line_h * len(lines) + pad_y * 2 - (line_h - fsize)
-    bottom = int(height * 0.08)
+    bottom = int(height * float(merged.get("bottom_frac") or 0.08))
     y0 = (height - box_h) // 2 if merged.get("position") == "center" else height - box_h - bottom
     lower = preset_name == "lower_third"
     x0 = width // 20 if lower else (width - box_w) // 2
     if merged.get("pill", True):
-        draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=radius, fill=(0, 0, 0, 185))
+        draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=radius,
+                               fill=(0, 0, 0, int(merged.get("pill_alpha", 185))))
     stroke = int(merged.get("stroke") or 0)
     y = y0 + pad_y
     for li, ln in enumerate(lines):
@@ -183,6 +228,9 @@ def caption_png(text: str, out_path: Path, width: int, height: int, style: dict 
             hw = draw.textlength(head + " ", font=font)
             draw.text((tx + hw, y), last, fill=(255, 184, 64), font=font, stroke_width=stroke, stroke_fill=(0, 0, 0))
         else:
+            if merged.get("shadow"):
+                _sh = int(merged["shadow"])
+                draw.text((tx + _sh, y + _sh), ln, fill=(0, 0, 0, 200), font=font, stroke_width=stroke, stroke_fill=(0, 0, 0))
             draw.text((tx, y), ln, fill=(255, 255, 255), font=font, stroke_width=stroke, stroke_fill=(0, 0, 0))
         y += line_h
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,7 +243,8 @@ def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int
     style = style or {}
     _preset = CAPTION_PRESETS.get(style.get("preset", "classic"), {})
     _scale = float(style.get("font_size_scale") or 1.0)
-    _fsize = int(max(24, height // 20) * _scale)
+    _cinema = style.get("preset") == "cinematic-2k"
+    _fsize = int((height * 0.038 if _cinema else max(24, height // 20)) * _scale)
     _align = 5 if style.get("position") == "center" else 2
     _upper = bool(_preset.get("uppercase") or style.get("uppercase"))
     _karaoke = style.get("preset") == "karaoke"
@@ -207,7 +256,9 @@ def write_ass(scenes: list[dict], out_path: Path, width: int = 1280, height: int
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
         " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow,"
         " Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,Inter,{_fsize},&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,{_align},40,40,36,1",
+        (f"Style: Default,Inter,{_fsize},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,4,1,2,{_align},40,40,{int(height * 0.052)},1"
+         if _cinema else
+         f"Style: Default,Inter,{_fsize},&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,{_align},40,40,36,1"),
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     for sc in scenes:
@@ -488,7 +539,8 @@ def _probe_duration(path: Path, ffprobe: str | None) -> float | None:
         return None
 
 
-def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, caption_mode: str) -> str:
+def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, caption_mode: str,
+                 profile: str = "clean", seg_dur: float | None = None) -> str:
     """Content hash for segment cache: image identity + captions + style.
     (Old key was index+duration only — regenerated images/captions were
     silently ignored because stale segments were reused.)"""
@@ -501,23 +553,27 @@ def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, cap
     payload = "|".join([ident, sc.get("motion", ""), f"{sc['duration']:.2f}",
                         caption_mode, repr(sorted((style or {}).items())),
                         ",".join(sc.get("atmosphere") or []),
+                        profile, f"{seg_dur or sc['duration']:.2f}",
                         ";".join(c["text"] for c in chunks)])
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
 def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path,
                     width: int, height: int, total_scenes: int,
-                    caption_mode: str = "burned", caption_style: dict | None = None) -> Path:
+                    caption_mode: str = "burned", caption_style: dict | None = None,
+                    profile: str = "clean", seg_dur: float | None = None, head_ext: float = 0.0) -> Path:
+    _cinematic = profile == "cinematic-2k"
+    _seg_dur = float(seg_dur if seg_dur is not None else sc["duration"])
     chunks = (caption_chunks(sc, max_chars=20, max_dur=1.4)
               if (caption_style or {}).get("preset") == "karaoke" else caption_chunks(sc)) \
         if caption_mode in ("burned", "both") else []
-    key = _segment_key(idx, sc, chunks, caption_style, caption_mode)
+    key = _segment_key(idx, sc, chunks, caption_style, caption_mode, profile, _seg_dur)
     seg = workdir / f"seg_{idx:04d}_{key}.mp4"
     ffprobe = shutil.which("ffprobe")
     got = _probe_duration(seg, ffprobe)
-    if got is not None and abs(got - float(sc["duration"])) < 0.6 and seg.stat().st_size > 10_000:
+    if got is not None and abs(got - _seg_dur) < 0.6 and seg.stat().st_size > 10_000:
         return seg  # resumable AND content-identical
-    frames = max(1, int(round(sc["duration"] * 30)))
+    frames = max(1, int(round(_seg_dur * 30)))
     _sw = _sh = 0
     try:
         from PIL import Image as _PI
@@ -529,7 +585,7 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
     for ci, ch in enumerate(chunks):
         cp = caption_png(ch["text"], workdir / f"cap_{idx:04d}_{ci:02d}.png", width, height, caption_style)
         cmd += ["-loop", "1", "-framerate", "30", "-i", str(cp)]
-    atmosphere = list(sc.get("atmosphere") or [])
+    atmosphere = [] if _cinematic else list(sc.get("atmosphere") or [])
     atmos_inputs: list[int] = []
     next_input = 1 + len(chunks)
     for kind in ("rain", "embers"):
@@ -539,20 +595,26 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
             atmos_inputs.append(next_input)
             next_input += 1
     gutter_input = None
-    if sc.get("chapter_start") and idx > 0:
+    if not _cinematic and sc.get("chapter_start") and idx > 0:
         cmd += ["-loop", "1", "-framerate", "30", "-i", str(_gutter_png(workdir, width, height))]
         gutter_input = next_input
         next_input += 1
-    filt = _scene_filter(sc.get("motion", "static"), frames, width, height, _sw, _sh, atmosphere)
-    # cinematic preset: letterbox bars via the dead-code branch, now wired
-    if (caption_style or {}).get("preset") == "cinematic" and "letterbox" not in atmosphere:
-        atmosphere = atmosphere + ["letterbox"]
+    if _cinematic:
+        # Ken Burns from a 3840-wide pre-scale (jitter-free), alternating zoom
+        filt = zoompan_filter(idx, _seg_dur, width, height)
+        label = "v0"
+        filt += f"[{label}]"
+    else:
         filt = _scene_filter(sc.get("motion", "static"), frames, width, height, _sw, _sh, atmosphere)
-    label = "v0"
-    filt += f"[{label}]"
+        if (caption_style or {}).get("preset") == "cinematic" and "letterbox" not in atmosphere:
+            atmosphere = atmosphere + ["letterbox"]
+            filt = _scene_filter(sc.get("motion", "static"), frames, width, height, _sw, _sh, atmosphere)
+        label = "v0"
+        filt += f"[{label}]"
     for ci, ch in enumerate(chunks):
-        end = ch["start"] + ch["duration"]
-        filt += f";[{label}][{ci+1}:v]overlay=0:0:enable='between(t,{ch['start']:.3f},{end:.3f})'[v{ci+1}]"
+        _cs = ch["start"] + head_ext
+        end = _cs + ch["duration"]
+        filt += f";[{label}][{ci+1}:v]overlay=0:0:enable='between(t,{_cs:.3f},{end:.3f})'[v{ci+1}]"
         label = f"v{ci+1}"
     for ai in atmos_inputs:
         filt += f";[{label}][{ai}:v]overlay=0:0[v{ai}]"
@@ -560,25 +622,59 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
     if gutter_input is not None:
         filt += f";[{label}][{gutter_input}:v]overlay=0:0:enable='between(t,0,0.18)'[vg]"
         label = "vg"
-    # hard cut to next panel — no fade transitions
+    # clean profile: hard cut; cinematic: assembly pass crossfades segments
     filt += f";[{label}]null[vout]"
-    cmd += ["-filter_complex", filt, "-map", "[vout]", "-an", "-t", f"{sc['duration']:.3f}"]
-    cmd += encoder_args(encoder, height)
+    cmd += ["-filter_complex", filt, "-map", "[vout]", "-an", "-t", f"{_seg_dur:.3f}"]
+    cmd += encoder_args(encoder, height, "segment" if _cinematic else "final")
     cmd += [str(seg)]
     _run(cmd)
     return seg
+
+
+def _assemble_cinematic(ffmpeg: str, seg_paths: list[Path], durations: list[float],
+                        workdir: Path, width: int, height: int) -> Path:
+    """Cinematic assembly: xfade chain (0.5s) + unified film grain, encoded
+    once (VideoToolbox 18M on Apple Silicon, else libx264 CRF17). Segment
+    durations already include the +0.5s head extension after the first, so
+    total runtime == sum(narration durations) exactly."""
+    out = workdir / "_assembled.mp4"
+    inputs: list[str] = []
+    for pth in seg_paths:
+        inputs += ["-i", str(pth)]
+    if len(seg_paths) == 1:
+        filt = "[0:v]noise=alls=4:allf=t+u,format=yuv420p[vout]"
+    else:
+        offsets = xfade_offsets(durations)
+        filt = "[0:v][1:v]" + f"xfade=transition=fade:duration={XFADE_DUR}:offset={offsets[0]:.3f}[vx1]"
+        for i in range(2, len(seg_paths)):
+            filt += f";[vx{i-1}][{i}:v]xfade=transition=fade:duration={XFADE_DUR}:offset={offsets[i-1]:.3f}[vx{i}]"
+        filt += f";[vx{len(seg_paths)-1}]noise=alls=4:allf=t+u,format=yuv420p[vout]"
+    enc = "libx264"
+    try:
+        r = subprocess.run([ffmpeg, "-encoders"], capture_output=True, text=True, timeout=30)
+        if "h264_videotoolbox" in (r.stdout or ""):
+            enc = "h264_videotoolbox"
+    except Exception:
+        pass
+    cmd = [ffmpeg, "-y", "-v", "error"] + inputs + \
+          ["-filter_complex", filt, "-map", "[vout]", "-an"] + encoder_args(enc, height, "final") + [str(out)]
+    _run(cmd)
+    return out
 
 
 def render_video(scenes: list[dict], workdir: Path, out_path: Path,
                  width: int = 1280, height: int = 720, chapters: list[dict] | None = None,
                  music=True, seed_text: str = "studio", mood: str = "calm",
                  caption_mode: str = "burned", caption_style: dict | None = None,
-                 on_progress=None, music_offset: float = 0.0, light_generated: bool = False) -> Path:
-    """music: True/'generated-light' -> ultra-light sparse bed; 'generated'
+                 on_progress=None, music_offset: float = 0.0, light_generated: bool = False,
+                 profile: str = "clean") -> Path:
+    """profile='cinematic-2k': Ken Burns zoompan segments + xfade assembly +
+    film grain + cinema subtitles. profile='clean': hard cuts, no effects.
+    music: True/'generated-light' -> ultra-light sparse bed; 'generated'
     -> full procedural bed in `mood`; Path -> imported track looped from
     `music_offset`; False/'off' -> narration only.
-    Hard cuts only: no fades, no atmosphere overlays, no chapter stings.
     caption_mode: burned (default) | soft | both | off."""
+    _cinematic = profile == "cinematic-2k"
     # Hard cuts only (user direction): no atmosphere overlays, no letterbox.
     for _sc in scenes:
         _sc["atmosphere"] = []
@@ -592,10 +688,14 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
     import threading as _th
     _lock = _th.Lock()
 
+    _durations = [float(sc["duration"]) for sc in scenes]
+    _seg_durs = [d + (XFADE_DUR if ( _cinematic and i > 0) else 0.0) for i, d in enumerate(_durations)]
+
     def _one(args):
         idx, sc = args
         p = _encode_segment(ffmpeg, encoder, idx, sc, workdir, width, height, len(scenes),
-                            caption_mode, caption_style)
+                            caption_mode, caption_style, profile=profile,
+                            seg_dur=_seg_durs[idx], head_ext=(XFADE_DUR if (_cinematic and idx > 0) else 0.0))
         with _lock:
             done_count["n"] += 1
             if on_progress:
@@ -608,11 +708,23 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
         seg_paths = list(ex.map(_one, list(enumerate(scenes))))
 
-    concat_list = workdir / "concat.txt"
-    concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in seg_paths))
-    joined_v = workdir / "_joined_v.mp4"
-    _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list),
-          "-c", "copy", str(joined_v)])
+    if _cinematic:
+        try:
+            joined_v = _assemble_cinematic(ffmpeg, seg_paths, _durations, workdir, width, height)
+        except Exception:
+            import logging as _lg
+            _lg.getLogger("yovideo.render").exception("cinematic assembly failed — falling back to hard-cut concat")
+            concat_list = workdir / "concat.txt"
+            concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in seg_paths))
+            joined_v = workdir / "_joined_v.mp4"
+            _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                  "-c", "copy", str(joined_v)])
+    else:
+        concat_list = workdir / "concat.txt"
+        concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in seg_paths))
+        joined_v = workdir / "_joined_v.mp4"
+        _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+              "-c", "copy", str(joined_v)])
 
     # ---- audio: join narration once, duck music under it, stings, loudnorm
     total_dur = sum(float(s["duration"]) for s in scenes)

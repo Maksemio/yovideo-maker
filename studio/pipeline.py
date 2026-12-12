@@ -468,7 +468,7 @@ class ProductionPipeline:
         target_minutes = float(payload.get("target_minutes", 1.0))
         # output resolution: payload > channel brand > 720p default
         _brand = channel.get("brand_json") if isinstance(channel.get("brand_json"), dict) else {}
-        _res = str(payload.get("resolution") or (_brand or {}).get("output_resolution") or "1920x1080")
+        _res = str(payload.get("resolution") or (_brand or {}).get("output_resolution") or "2560x1440")
         try:
             target_w, target_h = (int(x) for x in _res.lower().split("x"))
         except Exception:
@@ -630,6 +630,7 @@ class ProductionPipeline:
                 _cont_rounds = 0
                 _small_chunks = 0
                 while _ratio < 0.92 and _cont_rounds < 9 and not isinstance(llm, prov.TemplateLLM):
+                    self._ckpt(job, stage="script")  # cancellation checkpoint between chunks
                     _remaining_min = max(1.0, (_expected - _w) / _wpm)
                     _last = (script["scenes"][-1].get("narration", "") if script.get("scenes") else "")
                     _secs = ", ".join(dict.fromkeys(str(x.get("section", "")) for x in script["scenes"] if x.get("section")))
@@ -1010,8 +1011,10 @@ class ProductionPipeline:
                 _caps = {**(channel.get("brand_json", {}).get("captions") or {} if isinstance(channel.get("brand_json"), dict) else {}),
                          **(payload.get("captions") or {})}
                 _cap_mode = _caps.get("mode") or "burned"
-                if payload.get("autopilot") and not _caps.get("preset"):
-                    _caps = {**_caps, "preset": "karaoke"}
+                _render_profile = str(payload.get("render_profile")
+                                      or (_brand or {}).get("render_profile") or "cinematic-2k")
+                if not _caps.get("preset"):
+                    _caps = {**_caps, "preset": "cinematic-2k" if _render_profile == "cinematic-2k" else "karaoke"}
                 _cap_style = {k: v for k, v in _caps.items() if k != "mode"}
                 if _caps.get("preset") and "preset" not in _cap_style:
                     _cap_style["preset"] = _caps["preset"]
@@ -1081,6 +1084,7 @@ class ProductionPipeline:
                 render_mod.render_video(render_scenes, vdir / "render_work", out,
                                         width=target_w, height=target_h, chapters=chapters,
                                         music=_music_arg, seed_text=f"{video_id}|{topic}", mood=_mood,
+                                        profile=_render_profile,
                                         music_offset=_music_offset,
                                         light_generated=(_music_arg == "generated-light"),
                                         caption_mode=_cap_mode, caption_style=_cap_style or None,
@@ -1156,7 +1160,7 @@ class ProductionPipeline:
                 "factcheck": cp["script"].get("factcheck"),
                 "stt_verify": cp.get("stt_verify"),
                 "providers": {"image": getattr(img_provider, "id", "?"), "tts": tts_used,
-                              "llm": cp["script"].get("provider", "?"), "render": "ffmpeg-v2",
+                              "llm": cp["script"].get("provider", "?"), "render": f"ffmpeg-v2-{_render_profile}",
                               "encoder": cp.get("encoder"), "music": cp.get("music_info"),
                               "captions": cp.get("caption_mode")},
                 "duration_check": cp["script"].get("duration_check"),

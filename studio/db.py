@@ -270,13 +270,15 @@ class Store:
         self.conn.execute(f"UPDATE jobs SET {','.join(cols)} WHERE id=?", vals)
         self.conn.commit()
 
-    def recover_interrupted(self) -> int:
-        """On startup: running -> queued (checkpoint preserved). Idempotent."""
-        cur = self.conn.execute(
+    def recover_interrupted(self) -> list[str]:
+        """On startup: running -> queued (checkpoint preserved). Idempotent.
+        Returns the recovered job ids (boot dispatch resumes ONLY these)."""
+        ids = [r[0] for r in self.conn.execute("SELECT id FROM jobs WHERE state='running'").fetchall()]
+        self.conn.execute(
             "UPDATE jobs SET state='queued', updated_at=? WHERE state='running'", (time.time(),)
         )
         self.conn.commit()
-        return cur.rowcount
+        return ids
 
     # -- videos / assets --------------------------------------------------
     def create_video(self, channel_id: str, job_id: str, topic: str, title: str = "") -> str:

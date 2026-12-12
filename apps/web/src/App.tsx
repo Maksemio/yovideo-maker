@@ -595,7 +595,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   const existing = channels.find((c: any) => c.id === channelId) || channels[0];
   const [form, setForm] = useState<any>({
     name: existing?.name || '', niche: existing?.niche || 'Psychological mystery & dark sci-fi stories', language: existing?.language || 'en',
-    resolution: existing?.brand_json?.output_resolution || '1920x1080',
+    resolution: existing?.brand_json?.output_resolution || '2560x1440',
     visual_style: existing?.brand_json?.visual_style || '2D graphic novel dark comic illustration, bold ink outlines, deep blues/teals with amber accents, halftone shading, wide cinematic compositions', voice: existing?.brand_json?.voice || '',
     palette: existing?.brand_json?.palette || '',
     autopilot: false, autoupload: true, visibility: 'private', strict: true,
@@ -651,8 +651,8 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
           <label className="fl">Language<input value={form.language} onChange={e => set('language', e.target.value)} placeholder="en" /></label>
           <label className="fl">Output resolution
             <select value={form.resolution} onChange={e => set('resolution', e.target.value)}>
-              <option value="1280x720">720p (1280×720)</option><option value="1920x1080">1080p (1920×1080)</option>
-              <option value="2560x1440">1440p (2560×1440)</option><option value="3840x2160">4K (3840×2160)</option>
+              <option value="1280x720">720p (1280×720)</option><option value="1920x1080">1080p (1920×1080)</option><option value="2560x1440">2K (2560×1440)</option>
+              <option value="3840x2160">4K (3840×2160)</option>
             </select></label>
         </>)}
         {step === 1 && (<>
@@ -729,7 +729,7 @@ function Studio({ channelId, go }: any) {
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [estMin, setEstMin] = useState(5);
-  const [estRes, setEstRes] = useState('1920x1080');
+  const [estRes, setEstRes] = useState('2560x1440');
   const [est, setEst] = useState<any>(null);
   useEffect(() => {
     const t = setTimeout(() => {
@@ -747,7 +747,7 @@ function Studio({ channelId, go }: any) {
         const f = new FormData(e.currentTarget as HTMLFormElement);
         try {
           const r = await post('/api/produce', { topic: f.get('topic'), niche: f.get('niche') || null, channel_id: channelId || null,
-            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '1920x1080'),
+            target_minutes: parseFloat(String(f.get('minutes') || '5')), resolution: String(f.get('resolution') || '2560x1440'),
             force: f.get('force') === 'on',
             captions: { mode: String(f.get('caption_mode') || 'burned'), preset: String(f.get('caption_preset') || 'classic') },
             music: { mood: String(f.get('music_mood') || 'calm'), mode: String(f.get('music_mood') || 'calm') === 'off' ? 'off' : 'generated' },
@@ -760,9 +760,8 @@ function Studio({ channelId, go }: any) {
         <label className="fl">Niche<input name="niche" placeholder="science explained" /></label>
         <label className="fl">Length (minutes)<input name="minutes" type="number" step="0.5" min="0.5" defaultValue={5} onChange={e => setEstMin(parseFloat(e.target.value) || 5)} /></label>
         <label className="fl">Output resolution
-          <select name="resolution" defaultValue="1920x1080" onChange={e => setEstRes(e.target.value)}>
-            <option value="1280x720">720p</option><option value="1920x1080">1080p</option>
-            <option value="2560x1440">1440p</option><option value="3840x2160">4K</option>
+          <select name="resolution" defaultValue="2560x1440" onChange={e => setEstRes(e.target.value)}>
+            <option value="1280x720">720p</option><option value="2560x1440">2K (2560×1440)</option><option value="1920x1080">1080p</option><option value="3840x2160">4K</option>
           </select></label>
         {est && (
           <div className="job" aria-live="polite">
@@ -779,7 +778,7 @@ function Studio({ channelId, go }: any) {
         <label className="fl">Caption style
           <select name="caption_preset" defaultValue="classic">
             <option value="classic">Classic box</option><option value="pop">Bold pop (highlight)</option>
-            <option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option>
+            <option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option><option value="cinematic-2k">Cinema 2K (pill, minimal)</option>
           </select></label>
         <label className="fl">Voice (this video)
           <VoiceSelect name="voice" /></label>
@@ -1514,7 +1513,7 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
         setSaving(true);
         try {
           const prevBrand = ch?.brand_json || {};
-          const brand = { ...prevBrand, visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette'),
+          const brand = { ...prevBrand, visual_style: f.get('visual_style'), voice: f.get('voice'), palette: f.get('palette'), render_profile: f.get('render_profile'),
                    captions: { mode: f.get('caption_mode'), preset: f.get('caption_preset') },
                    music: { mood: f.get('music_mood'), mode: f.get('music_mood') === 'auto' ? 'auto' : (f.get('music_mood') === 'off' ? 'off' : 'generated') } };
           let target = ch;
@@ -1548,7 +1547,12 @@ function Settings({ channels, channelId, features, setFeature, refresh, go, onRe
           </select></label>
         <label className="fl">Caption style
           <select name="caption_preset" defaultValue={ch?.brand_json?.captions?.preset || 'classic'}>
-            <option value="classic">Classic box</option><option value="pop">Bold pop</option><option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option>
+            <option value="classic">Classic box</option><option value="pop">Bold pop</option><option value="minimal">Minimal outline</option><option value="lower_third">Lower-third</option><option value="karaoke">Karaoke (word-by-word)</option><option value="cinematic">Cinematic (letterbox)</option><option value="cinematic-2k">Cinema 2K (pill, minimal)</option>
+          </select></label>
+        <label className="fl">Render profile (channel default)
+          <select name="render_profile" defaultValue={ch?.brand_json?.render_profile || 'cinematic-2k'}>
+            <option value="cinematic-2k">Cinematic 2K — Ken Burns + crossfades + film grain</option>
+            <option value="clean">Clean cuts — no motion effects</option>
           </select></label>
         <label className="fl">Music mood (channel default)
           <select name="music_mood" defaultValue={ch?.brand_json?.music?.mode === 'auto' || !ch?.brand_json?.music?.mode ? 'auto' : (ch?.brand_json?.music?.mood || 'calm')}>

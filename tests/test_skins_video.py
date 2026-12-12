@@ -6,12 +6,17 @@ from studio.providers import enhance_image_prompts, TemplateLLM
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_no_slow_zoom_anywhere():
+def test_zoom_only_in_cinematic_profile():
+    # Clean profile stays zoom-free full-frame (the old invariant);
+    # Ken Burns zoompan lives ONLY in the cinematic-2k profile helper.
     f = rm._scene_filter("slow_zoom_in", 300, 1280, 720, 1280, 720)
     assert "zoompan" not in f
     assert "crop=" not in f  # full-frame: nothing cropped away
-    src = (ROOT / "studio/render.py").read_text()
-    assert "zoompan=z=" not in src
+    zin = rm.zoompan_filter(0, 8.0, 2560, 1440)
+    zout = rm.zoompan_filter(1, 8.0, 2560, 1440)
+    assert "zoompan" in zin and "3840" in zin and "2560x1440" in zin
+    assert zin != zout  # alternates zoom-in / zoom-out by panel parity
+    assert "1+0.04" in zin and "1.04-0.04" in zout
 
 
 def test_atmosphere_selection():

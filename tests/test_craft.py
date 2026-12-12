@@ -27,7 +27,7 @@ def test_encoder_args_videotoolbox_bitrate():
     args = rm.encoder_args("h264_videotoolbox", 1080)
     assert "h264_videotoolbox" in args and "12M" in args
     args2 = rm.encoder_args("libx264", 720)
-    assert "libx264" in args2 and "18" in args2
+    assert "libx264" in args2 and "17" in args2  # cinematic final CRF17
 
 
 def test_batch_prompt_enhance_fallback():

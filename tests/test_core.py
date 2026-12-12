@@ -62,7 +62,7 @@ def test_job_recovery_and_checkpoint(tmp_path):
     ch = store.create_channel("Test", niche="science")
     job = store.create_job(ch["id"], "produce_video", {"topic": "x"})
     store.update_job(job["id"], state="running", checkpoint={"script": {"scenes": []}})
-    assert store.recover_interrupted() == 1
+    assert len(store.recover_interrupted()) == 1
     j = store.get_job(job["id"])
     assert j["state"] == "queued"
     assert j["checkpoint"]["script"] == {"scenes": []}  # work preserved

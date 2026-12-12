@@ -474,9 +474,7 @@ class Autopilot:
         for s in _all_scheds:
             cfg = s.get("config") or {}
             nxt = next_run_at(cfg, s.get("last_run_at"), now) if s.get("enabled") else None
-            if _has_cycle and s["kind"] != "cycle":
-                nxt = None  # superseded legacy schedules don't drive the countdown
-            if s["kind"] in ("production", "cycle") and nxt:
+            if s["kind"] in ("production", "cycle") and nxt and not (_has_cycle and s["kind"] != "cycle"):
                 if next_prod is None or nxt < next_prod:
                     next_prod = nxt
             schedules.append({**s, "label": CYCLE_INFO.get(s["kind"], (s["kind"], ""))[0],
