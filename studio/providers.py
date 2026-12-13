@@ -112,6 +112,10 @@ def script_prompt(topic: str, niche: str, target_minutes: float, context: str = 
                   "then escalating revelation beats, a midpoint twist, a climax revelation, and a final scene "
                   "that lands the ending AND invites viewers to subscribe for the next story. "
                   "Section titles must be distinct chapter names — never repeat a title pattern.\n"
+                  "- RETENTION: no greetings or slow introductions. Every ~2 scenes must add a new discovery, "
+                  "revelation or complication that deepens the central mystery. Believable crew: distinct "
+                  "personalities who disagree, make mistakes and react naturally. The ending must explain the "
+                  "clues — no random twists, no unexplained mysteries.\n"
                   if _fiction else
                   "\n- Clear structure: hook, setup, core content with rising stakes, payoff, memorable close.\n")
     return f"""You are a professional YouTube scriptwriter. Write a narration script for a video.
@@ -122,8 +126,9 @@ Target length: about {target_minutes} minutes (~{n} scenes, 35-50 words of narra
 {ctx}
 Rules:{_structure}- Compelling opening hook in scene 0. Clear structure, natural spoken language, no filler intros.
 - NEVER invent statistics, dates, quotations or named studies. If you state a fact, it must be common knowledge; otherwise phrase as explanation/question.
-- Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (always "static" — movement comes from panel cuts and atmosphere, not camera zooms).
-- Consistency: if a character or place recurs, describe them with IDENTICAL words every time (same age, hair, outfit, features). Keep compositions wide with breathing room and leave the bottom of frame clear for captions.
+- Each scene needs: section (chapter title), narration (spoken text only), visual_brief (one concrete image description), motion (always "static" — movement comes from scene cuts, not camera zooms).
+- Consistency: if a character or place recurs, describe them with IDENTICAL words every time (same age, hair, outfit, features). Keep compositions wide with breathing room; main subject in the upper two-thirds with the ground continuing to the bottom edge.
+- visual_brief must never mention signs, screens, books, maps, documents, labels, logos or lettering — every surface is plain and unmarked.
 - Also return "title": a compelling, specific YouTube title for THIS video (max 70 characters). For a fictional story, the story's own intriguing title (e.g. "The Whispering Signal from Europa") — never a meta label like "Deep dive: ...". For non-fiction, a clear benefit-driven title.
 - Return ONLY a JSON object: {{"title": "...", "scenes": [{{"index":0,"section":"...","narration":"...","visual_brief":"...","motion":"static"}}], "claims": ["any factual claim made, verbatim"]}}
 No markdown fences, no commentary."""
@@ -453,6 +458,11 @@ class DiffusersImageProvider:
             pipe.enable_attention_slicing()
         except Exception:
             pass
+        try:
+            pipe.enable_vae_slicing()
+            pipe.enable_vae_tiling()
+        except Exception:
+            pass
         self._pipe = pipe
         self._device = device
         return pipe
@@ -708,9 +718,17 @@ def canonical_style_text(style_bible: str) -> str:
     ('Never use anime…', 'Avoid …') — in a positive prompt those tokens
     ATTRACT the forbidden styles. Capped to ~32 words for prompt weight."""
     text = " ".join(str(style_bible or "").split())
+    # De-trigger: words that prime text/watermark imitation in diffusion models
+    # are rewritten to neutral painterly equivalents (existing channels fixed
+    # automatically, no manual re-save needed).
+    import re as _re_trig
+    for _pat, _sub in ((r"graphic\s+novel", "painterly sequential"), (r"dark\s+comic", "dark painterly"),
+                       (r"comic\s+illustration", "painting"), (r"\billustration\b", "painting"),
+                       (r"\bcinematic\b", "wide-view"), (r"halftone\s+shading", "soft textured shading")):
+        text = _re_trig.sub(_pat, _sub, text, flags=_re_trig.IGNORECASE)
     if not text:
-        return ("2D graphic novel dark comic illustration, bold ink outlines, "
-                "limited palette of deep blues and teals with warm amber accents, halftone shading")
+        return ("painterly dark story scene, bold ink outlines, "
+                "limited palette of deep blues and teals with warm amber accents, soft textured shading")
     clauses = []
     for part in text.replace(";", ".").split("."):
         kept = []
@@ -794,18 +812,50 @@ def sanitize_brief(text: str) -> str:
     return out
 
 
+def clean_panel_edges(image_path, strip_frac: float = 0.20) -> bool:
+    """Deterministic glyph removal: overwrite the bottom strip (both bottom
+    corners included) with a feathered vertical clone-stretch of the band
+    above it. Prompts already mandate a clear bottom and burned captions
+    cover the center — so no composition is lost, and no corner glyph can
+    survive. Runs on the raw generation BEFORE upscale (ESRGAN would
+    otherwise sharpen glyphs into crisp fake lettering)."""
+    try:
+        from PIL import Image, ImageFilter
+        img = Image.open(image_path).convert("RGB")
+        w, h = img.size
+        strip = int(h * strip_frac)
+        if strip < 8 or h - strip < 16:
+            return False
+        band_top = max(0, h - strip - int(h * 0.08))
+        band = img.crop((0, band_top, w, h - strip)).resize((w, strip))
+        band = band.filter(ImageFilter.GaussianBlur(radius=5))
+        # feathered paste: alpha ramps 0->255 across the top 40% of the strip
+        feather = int(strip * 0.5)
+        alpha = Image.new("L", (w, strip), 255)
+        px = alpha.load()
+        for y in range(feather):
+            a = int(255 * y / max(1, feather))
+            for x in range(w):
+                px[x, y] = a
+        img.paste(band, (0, h - strip), alpha)
+        img.save(image_path)
+        return True
+    except Exception:
+        return False
+
+
 def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
     brief = sanitize_brief(brief)
-    base_suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
-                   "limited palette of deep blues and teals with warm amber accents, halftone shading, "
-                   "wide cinematic composition with breathing room, no text, no letters, no signs, no numbers, no writing anywhere, no watermark")
+    base_suffix = (", painterly dark story scene, bold ink outlines, "
+                   "limited palette of deep blues and teals with warm amber accents, soft textured shading, "
+                   "wide view with breathing room, every surface plain and unmarked, clean empty edges")
     if style_bible:
-        base_suffix += f", style: {style_bible}"
+        base_suffix = f", {canonical_style_text(style_bible)}, every surface plain and unmarked, clean empty edges"
     if llm is None or isinstance(llm, TemplateLLM):
         return brief + base_suffix, "template-suffix"
     prompt = (f"You are a prompt engineer for an image model. Rewrite this scene brief as one vivid "
               f"diffusion prompt (<=60 words, concrete visual details, consistent style). "
-              f"Style bible: {style_bible or '2D graphic novel dark comic illustration, bold ink outlines, deep blue-teal palette with amber accents, halftone shading'}. "
+              f"Style bible: {canonical_style_text(style_bible)}. "
               f"Brief: {brief}\nOutput only the prompt.")
     try:
         if hasattr(llm, "generate_text"):
@@ -841,9 +891,13 @@ def _enforce_prompt_identity(prompts: dict, canon_style: str, characters: list) 
             desc = str(c.get("descriptor", "")).strip()
             if name and desc and name.split()[0].lower() in p.lower() and desc[:40].lower() not in p.lower():
                 added.append(desc)
+        p = sanitize_brief(p)
+        _tail = ", every surface plain and unmarked, clean empty edges"
+        _body = p.rstrip(", ")
         if added:
-            p = p.rstrip(", ") + ", " + ", ".join(added) + ", no text, no letters, no signs, no numbers, no writing anywhere, no watermark"
-        out[idx] = p[:600]
+            _body = _body + ", " + ", ".join(added)
+        _body = _body[:max(200, 600 - len(_tail))]
+        out[idx] = _body + _tail
     return out
 
 
@@ -864,7 +918,7 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str
     verbatim whenever the character is mentioned — this is what stops
     panel-to-panel face/style drift."""
     _canon = canonical_style_text(style_bible)
-    suffix = f", {_canon}, no text, no letters, no signs, no numbers, no writing anywhere, no watermark"
+    suffix = f", {_canon}, every surface plain and unmarked, clean empty edges"
     briefs = [sanitize_brief(b) for b in briefs]
     fallback = {i: b + suffix for i, b in enumerate(briefs)}
     if llm is None or isinstance(llm, TemplateLLM) or not briefs:
@@ -872,10 +926,9 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str
     listing = "\n".join(f"{i}: {b}" for i, b in enumerate(briefs))
     prompt = (f"You are a prompt engineer for an image model. For each numbered scene brief, "
               f"write ONE vivid diffusion prompt (<=60 words, concrete details, consistent style). "
-              f"NEVER depict readable text, letters, signs, numbers, labels or writing of any kind — "
-              f"screens and displays show abstract glowing patterns only. "
+              f"Every surface is plain and unmarked; displays show only abstract glowing patterns. "
               f"Recurring characters/places MUST be described with identical wording in every prompt. "
-              f"Wide compositions with breathing room; keep the bottom of frame clear for captions. "
+              f"Wide compositions with breathing room; main subject in the upper two-thirds, ground and atmosphere continuing uninterrupted to the bottom edge. "
               + ("Characters (use these EXACT descriptors verbatim whenever they appear):\n"
                  + "\n".join(f"- {c.get('name')}: {c.get('descriptor')}" for c in (characters or [])) + "\n" if characters else "")
               + f"Style bible: {_canon}."
@@ -973,6 +1026,14 @@ class RealESRGANUpscaler:
     def upscale(self, image_path: Path, target_w: int, target_h: int, out_path: Path) -> Path:
         try:
             import torch
+            # basicsr imports torchvision.transforms.functional_tensor (removed
+            # in torchvision>=0.17); shim it to the modern functional module.
+            try:
+                import sys as _sys
+                import torchvision.transforms.functional as _tf
+                _sys.modules.setdefault("torchvision.transforms.functional_tensor", _tf)
+            except Exception:
+                pass
             from basicsr.archs.rrdbnet_arch import RRDBNet
             from realesrgan import RealESRGANer
         except Exception:
@@ -987,12 +1048,20 @@ class RealESRGANUpscaler:
                     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth", weights)
             if self._up is None:
                 device = "mps" if torch.backends.mps.is_available() else "cpu"
-                model = RRDBNet(num_in_ch=3, num_sub=23, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
+                model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
                 self._up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=256,
                                         half=True, device=device)
-            _, out = self._up.enhance(str(image_path), outscale=target_w / max(1, _pil_image_size(image_path)[0]))
+            # RealESRGANer.enhance takes an np array (BGR), not a path
+            import numpy as _np
+            from PIL import Image as _PI
+            _arr = _np.array(_PI.open(image_path).convert("RGB"))[:, :, ::-1]  # RGB->BGR
+            _res = self._up.enhance(_arr, outscale=target_w / max(1, _pil_image_size(image_path)[0]))
+            _out = _res[0] if isinstance(_res, tuple) else _res  # (BGR ndarray, path-str) per realesrgan API
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out.save(out_path)
+            if hasattr(_out, "save"):
+                _out.save(out_path)
+            else:
+                _PI.fromarray(_np.asarray(_out)[:, :, ::-1]).save(out_path)
             self.last_upscaler = self.id
             return out_path
         except Exception:
@@ -1000,9 +1069,27 @@ class RealESRGANUpscaler:
             return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
 
 
+class UpscaleWorkerProvider:
+    """ESRGAN/Lanczos in its own killable subprocess (separate RAM budget
+    from the resident FLUX pipeline)."""
+    id = "upscale-worker"
+
+    def upscale(self, in_path, target_w, target_h, out_path):
+        _r = _get_worker("upscale").request("upscale", {"in_path": str(in_path), "target_w": target_w,
+                                                        "target_h": target_h, "out_path": str(out_path)},
+                                            timeout=600)
+        if isinstance(_r, dict):
+            self.last_upscaler = _r.get("upscaler", "unknown")
+            return Path(_r.get("path", out_path))
+        return Path(_r)
+
+    def unload(self):
+        kill_worker("upscale")
+
+
 def get_upscaler() -> object:
     if _workers_enabled() and os.environ.get("STUDIO_UPSCALER", "auto") != "lanczos":
-        return ImageWorkerProvider()
+        return UpscaleWorkerProvider()
     mode = os.environ.get("STUDIO_UPSCALER", "auto")
     if mode == "realesrgan":
         return RealESRGANUpscaler()
@@ -1102,6 +1189,8 @@ def free_heavy_models(except_kind: str | None = None) -> None:
     if except_kind != "image":
         unload_image_singleton()
         kill_worker("image")
+    if except_kind not in ("image", "upscale"):
+        kill_worker("upscale")
     if except_kind != "tts":
         unload_tts_singletons()
     try:

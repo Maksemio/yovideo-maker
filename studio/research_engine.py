@@ -257,6 +257,92 @@ _STORY_PREMISES = [
 ]
 
 
+# --- Orbit-of-Whispers creative brief engine (v2) --------------------------
+STORY_TYPES = [
+    {"key": "alien_planets", "label": "Mysterious Alien Planets",
+     "discoveries": ["a landscape that changes overnight", "oceans that emit light from below the ice",
+                     "an enormous object buried beneath the desert", "weather that reacts to the crew's presence",
+                     "a forest where every organism points toward one location"],
+     "impossible": "the landscape rearranges itself while we sleep"},
+    {"key": "ancient_civilizations", "label": "Ancient Alien Civilizations",
+     "discoveries": ["a perfectly preserved city with no inhabitants", "an underground temple still generating power",
+                     "a machine that answers our ship's signals", "an artificial moon with an atmosphere inside"],
+     "impossible": "a city that was built a million years before humans existed is still lit at night"},
+    {"key": "unknown_life", "label": "Unknown Life and Alien Ecosystems",
+     "discoveries": ["an ecosystem that moves as one organism", "creatures communicating through light patterns",
+                     "a forest that grows toward our landing site", "life that photosynthesizes starlight"],
+     "impossible": "the wildlife avoids a valley that our scans show is empty"},
+    {"key": "lost_expeditions", "label": "Lost Space Expeditions",
+     "discoveries": ["a research station that should not exist on this planet", "a distress call in a dead language",
+                     "footprints in dust that has not been disturbed for a century", "a colony that received our messages decades before we sent them"],
+     "impossible": "someone arrived on this planet before us — and left a warning"},
+    {"key": "impossible_phenomena", "label": "Impossible Planetary Phenomena",
+     "discoveries": ["a day that repeats until the crew notices", "shadows falling the wrong way at noon",
+                     "gravity that changes with the weather", "a signal transmitted from beneath the entire planet"],
+     "impossible": "time runs differently below the equator of this world"},
+    {"key": "space_survival", "label": "Space Survival",
+     "discoveries": ["a storm that hunts heat signatures", "an environment that dissolves equipment overnight",
+                     "a canyon where every supply cache was already opened", "water that is drinkable only when the moons align"],
+     "impossible": "the planet's night lasts long enough to freeze steel"},
+    {"key": "cosmic_mysteries", "label": "Deep Space and Cosmic Mysteries",
+     "discoveries": ["identical structures on three separate planets", "a signal repeating from a star that died a century ago",
+                     "an object moving between planets against orbital mechanics", "constellations that rearrange around our position"],
+     "impossible": "the same structure exists on every planet in this system"},
+    {"key": "atmospheric_horror", "label": "Atmospheric Science-Fiction Horror",
+     "discoveries": ["a colony where every camera recorded the same dream", "crew recordings of a voice none of them recognize",
+                     "rooms that are larger inside than the ship that built them", "a silence so complete the suits record it as a signal"],
+     "impossible": "something on this planet has been studying the expedition since landing"},
+]
+_PLANET_A = ["Keplar", "Vey", "Thal", "Orin", "Yss", "Khar", "Mer", "Tol", "Asha", "Vel", "Nor", "Zei"]
+_PLANET_B = ["axis", "une", "ora", "ith", "ara", "oss", "ume", "ian", "esh", "ora"]
+_PLANET_C = ["", " Prime", " Minor", " Deep", " Reach"]
+
+
+def is_brief_channel(niche: str) -> bool:
+    """Orbit-of-Whispers-style creative brief detection (astronaut + planet)."""
+    t = (niche or "").lower()
+    return ("astronaut" in t and "planet" in t) or len(niche or "") > 800
+
+
+def brief_story_topic(brief: str, existing_topics=(), types_used=(), attempt: int = 0) -> dict:
+    """Creative-director story generation from the channel brief: rotates the
+    8 story types (least-used first), invents a new planet + central mystery
+    with an explainable payoff, titles in first-person expedition voice.
+    Deterministic per (brief, attempt, history)."""
+    import hashlib as _hl
+    existing = {(t or "").lower() for t in existing_topics}
+    used = [str(x) for x in (types_used or [])]
+    seed_src = f"{(brief or '')[:200]}|{attempt}|{len(existing)}|{','.join(used[-4:])}"
+    seed = int(_hl.md5(seed_src.encode()).hexdigest()[:8], 16)
+    counts = {t["key"]: used.count(t["key"]) for t in STORY_TYPES}
+    min_count = min(counts.values()) if counts else 0
+    candidates = [t for t in STORY_TYPES if counts.get(t["key"], 0) == min_count] or STORY_TYPES
+    stype = candidates[seed % len(candidates)]
+    for a in range(80):
+        s2 = seed + a * 131
+        pname = f"{_PLANET_A[s2 % len(_PLANET_A)]}{_PLANET_B[(s2 // 7) % len(_PLANET_B)]}{_PLANET_C[(s2 // 13) % len(_PLANET_C)]}"
+        disc = stype["discoveries"][(s2 // 3) % len(stype["discoveries"])]
+        imposs = stype["impossible"]
+        title_patterns = [
+            f"We Landed on a Planet Where {imposs}",
+            f"The Astronaut Found {disc}",
+            f"Something Was Following Our Expedition Across {pname}",
+            f"We Discovered {disc.title()} on {pname}",
+            f"{pname}: The Discovery Nobody Expected",
+            f"Our Expedition to {pname} Found Something Impossible",
+        ]
+        title = title_patterns[a % len(title_patterns)]
+        if title.lower() in existing or any(pname.lower() in e and disc[:18].lower() in e for e in existing if e):
+            continue
+        premise = (f"{stype['label']}. On {pname}, the crew discovers {disc}. "
+                   f"The central mystery deepens with every examination — but the explanation, "
+                   f"when it comes, makes every earlier clue fall into place.")
+        return {"title": title[:95], "premise": premise, "fiction": True,
+                "story_type": stype["key"], "planet": pname, "discovery": disc}
+    return {"title": f"We Landed on {pname}", "premise": f"{stype['label']} on {pname}.",
+            "fiction": True, "story_type": stype["key"], "planet": pname, "discovery": ""}
+
+
 def niche_story_topic(niche: str, existing_topics=(), attempt: int = 0) -> dict:
     """Niche-native story title + premise (fully-auto topic creation).
 

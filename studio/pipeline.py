@@ -414,7 +414,7 @@ def split_beats(scenes: list[dict], beat_words: int = 34) -> list[dict]:
         if len(chunks) < 2:  # punctuation-free long scene: hard-split by words
             chunks = [" ".join(words[i:i + beat_words]) for i in range(0, len(words), beat_words)]
         for bi, chunk in enumerate(chunks):
-            variant = "wide establishing view" if bi == 0 else ("closer detail view" if bi == 1 else "alternate angle, dramatic framing")
+            variant = "wide view, subject upper two-thirds" if bi == 0 else ("closer view of the same scene" if bi == 1 else "different viewpoint on the same scene")
             out.append({**sc, "narration": chunk,
                         "image_prompt": f"{sc.get('visual_brief') or sc.get('image_prompt') or ''}, {variant}",
                         "transition": "panel_cut", "beat": bi})
@@ -763,7 +763,7 @@ class ProductionPipeline:
             _style_bible = (_brand or {}).get("visual_style", "") if isinstance(_brand, dict) else ""
             if isinstance(_brand, dict) and _brand.get("palette"):
                 _style_bible = f"{_style_bible} palette: {_brand['palette']}".strip()
-            enhanced = cp.get("enhanced_prompts")
+            enhanced = cp.get("enhanced_prompts_v2")  # v2: de-triggered prompts (v1 cache poisoned)
             _char_bible = cp.get("character_bible")
             if enhanced is None:
                 cp = self._ckpt(job, stage="images")  # label BEFORE prompt-enhancement LLM call
@@ -782,15 +782,13 @@ class ProductionPipeline:
                     degraded.append("image prompt enhancement failed (raw prompts used)")
                     enhanced = {}
                     _char_bible = _char_bible or []
-                cp = self._ckpt(job, stage="images", enhanced_prompts=enhanced, character_bible=_char_bible)
+                cp = self._ckpt(job, stage="images", enhanced_prompts_v2=enhanced, character_bible=_char_bible)
                 job = self.store.get_job(job_id)
             _char_bible = _char_bible or []
-            # generation ladder (fast): generate LOW (576p), upscale+sharpen to
-            # the 1080p target — painterly style survives the upscale, and each
-            # panel renders ~2x faster than native-res generation.
-            if target_h <= 720:
-                gen_w, gen_h = 1024, 576
-            elif target_h <= 1080:
+            # generation ladder (fast + light): generate LOW (576p), AI-upscale
+            # (ESRGAN) to the 2K target — lower activation RAM than 720p/1080p
+            # generation, and the upscaler restores the detail that matters.
+            if target_h <= 1440:
                 gen_w, gen_h = 1024, 576
             else:
                 gen_w, gen_h = 1280, 720
@@ -814,8 +812,8 @@ class ProductionPipeline:
                     if not _sheet.exists():
                         try:
                             _sheet_dir.mkdir(parents=True, exist_ok=True)
-                            _sheet_prompt = (f"character portrait reference sheet, front view, "
-                                             f"{_c.get('descriptor', '')}, {_style_bible}, plain dark background, no text")
+                            _sheet_prompt = (f"single character portrait, front view, "
+                                             f"{prov.sanitize_brief(str(_c.get('descriptor', '')))}, {prov.canonical_style_text(_style_bible)}, plain dark background, every surface plain and unmarked")
                             img_provider.generate(_sheet_prompt, _sheet, width=768, height=768,
                                                   seed=prov.scene_seed(video_id, 0, str(_c.get("name")), 999))
                         except TypeError:
@@ -882,6 +880,12 @@ class ProductionPipeline:
                         degraded.append(_d)
                     prov.ProceduralImageProvider().generate(sc["image_prompt"], raw_path)
                     prov_used = "procedural-pillow (fallback)"
+                # deterministic glyph cleanup on the RAW panel (before upscale
+                # sharpens anything): bottom strip clone-blend kills corner pseudo-text
+                try:
+                    prov.clean_panel_edges(raw_path)
+                except Exception:
+                    pass
                 # upscale small-gen to target (always available Lanczos fallback)
                 try:
                     if prov_used.startswith("procedural"):

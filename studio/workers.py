@@ -15,6 +15,13 @@ import json
 import sys
 import traceback
 
+_PROTO = sys.stdout  # protocol channel; all library prints go to stderr
+
+
+def _emit(obj) -> None:
+    _PROTO.write(json.dumps(obj) + "\n")
+    _PROTO.flush()
+
 
 def _make_llm(params: dict):
     kind = params.get("provider_kind", "mlx")
@@ -59,11 +66,10 @@ def _llm_loop():
                 result = "pong"
             else:
                 raise ValueError(f"unknown method {method}")
-            sys.stdout.write(json.dumps({"id": rid, "ok": True, "result": result}) + "\n")
+            _emit({"id": rid, "ok": True, "result": result})
         except Exception as e:
-            sys.stdout.write(json.dumps({"id": rid, "ok": False,
-                                         "error": f"{type(e).__name__}: {e}"}) + "\n")
-        sys.stdout.flush()
+            _emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+        pass  # _emit flushes
 
 
 def _image_loop():
@@ -109,18 +115,56 @@ def _image_loop():
                 result = "pong"
             else:
                 raise ValueError(f"unknown method {method}")
-            sys.stdout.write(json.dumps({"id": rid, "ok": True, "result": result}) + "\n")
+            _emit({"id": rid, "ok": True, "result": result})
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
-            sys.stdout.write(json.dumps({"id": rid, "ok": False,
-                                         "error": f"{type(e).__name__}: {e}"}) + "\n")
-        sys.stdout.flush()
+            _emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+        pass  # _emit flushes
+
+
+def _upscale_loop():
+    """Separate process: ESRGAN activations never compete with the resident
+    FLUX pipeline (16GB) in the image worker."""
+    from .providers import RealESRGANUpscaler, LanczosUpscaler
+    from pathlib import Path
+    up = RealESRGANUpscaler()
+    lanczos = LanczosUpscaler()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        try:
+            if method == "upscale":
+                _p = up.upscale(Path(params["in_path"]), int(params["target_w"]),
+                                int(params["target_h"]), Path(params["out_path"]))
+                result = {"path": str(_p), "upscaler": getattr(up, "last_upscaler", up.id)}
+            elif method == "upscale_lanczos":
+                _p = lanczos.upscale(Path(params["in_path"]), int(params["target_w"]),
+                                     int(params["target_h"]), Path(params["out_path"]))
+                result = {"path": str(_p), "upscaler": lanczos.id}
+            elif method == "ping":
+                result = "pong"
+            else:
+                raise ValueError(f"unknown method {method}")
+            _emit({"id": rid, "ok": True, "result": result})
+        except Exception as e:
+            traceback.print_exc(file=sys.stderr)
+            _emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+        pass  # _emit flushes
 
 
 def main():
+    sys.stdout = sys.stderr  # library prints (tqdm, tiles) must not corrupt protocol
     kind = sys.argv[1] if len(sys.argv) > 1 else "llm"
     if kind == "image":
         _image_loop()
+    elif kind == "upscale":
+        _upscale_loop()
     else:
         _llm_loop()
 

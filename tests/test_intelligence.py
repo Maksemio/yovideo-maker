@@ -157,3 +157,26 @@ def test_tier_llm_choice_respects_ram(tmp_path, monkeypatch):
     finally:
         prov._RAM_CACHE.clear(); prov._RAM_CACHE.update(old)
         prov._LLM_SINGLETONS.clear()
+
+
+def test_brief_story_rotation_and_dedupe():
+    from studio.research_engine import brief_story_topic, is_brief_channel, STORY_TYPES
+    brief = "CINEMATIC ASTRONAUT AND MYSTERIOUS ALIEN PLANET STORIES " * 20
+    assert is_brief_channel(brief)
+    used, titles = [], []
+    for a in range(8):
+        t = brief_story_topic(brief, titles, used, attempt=a)
+        assert t["story_type"] in {x["key"] for x in STORY_TYPES}
+        assert t["title"] not in titles
+        assert t["planet"] and t["premise"]
+        titles.append(t["title"])
+        used.append(t["story_type"])
+    # rotation: first 8 picks cover all 8 types exactly once (least-used first)
+    assert len(set(used)) == 8, used
+
+
+def test_script_prompt_has_retention_rules():
+    from studio.providers import script_prompt
+    p = script_prompt("The Whispering Signal", "science fiction mystery stories", 5)
+    assert "RETENTION" in p and "no greetings" in p.lower()
+    assert "visual_brief must never mention" in p

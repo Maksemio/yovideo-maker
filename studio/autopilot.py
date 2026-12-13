@@ -192,6 +192,26 @@ class Autopilot:
         except Exception:
             return {}
 
+    def _brief_story(self, channel_id: str, niche: str, existing_topics, attempt: int) -> dict | None:
+        """Creative-brief story generation (Orbit-of-Whispers style channels):
+        rotates the brief's story categories, invents a new planet + mystery.
+        Records the type used so the next cycle rotates away from it."""
+        if not research_engine.is_brief_channel(niche):
+            return None
+        try:
+            _used_raw = self.store.feature(f"STORY_TYPES_USED:{channel_id}", "[]")
+            _used = research_engine.json.loads(_used_raw or "[]")
+        except Exception:
+            _used = []
+        story = research_engine.brief_story_topic(niche, existing_topics, _used, attempt=attempt)
+        if story.get("story_type"):
+            _used.append(story["story_type"])
+            try:
+                self.store.set_feature(f"STORY_TYPES_USED:{channel_id}", research_engine.json.dumps(_used[-24:]))
+            except Exception:
+                pass
+        return story
+
     def research_cycle(self, channel_id: str) -> dict:
         """Discover competitors (weekly) + poll RSS + refresh API stats;
         auto-create ideas from evidence-ranked seeds."""
@@ -281,15 +301,17 @@ class Autopilot:
                 if scored:
                     topic, rep = max(scored, key=lambda t: t[1].get("score") or 0)
                 else:
-                    # Niche-native topic: an original story title for fiction
-                    # channels (never meta-text like "Deep dive: <niche dump>").
-                    _story = research_engine.niche_story_topic(
-                        ch.get("niche", ""), existing_topics, attempt=len(existing_topics))
+                    # Brief-driven story (creative-director mode) when the
+                    # channel niche is a full creative brief; else niche-native.
+                    _story = self._brief_story(channel_id, ch.get("niche", ""), existing_topics, len(existing_topics)) \
+                        or research_engine.niche_story_topic(
+                            ch.get("niche", ""), existing_topics, attempt=len(existing_topics))
                     topic = _story["title"]
                     if topic in existing_topics:
                         topic = topic + " — a new angle"
                     rep = research_engine.deep_research_report(topic, ch.get("niche", ""), "rss-import", vids, own_rows, 10.0, profile=self._channel_profile(channel_id))
-                    rep = {**rep, "premise": _story.get("premise", ""), "fiction": _story.get("fiction", False)}
+                    rep = {**rep, "premise": _story.get("premise", ""), "fiction": _story.get("fiction", False),
+                           "story_type": _story.get("story_type"), "planet": _story.get("planet")}
                     self.store.add_research_report(channel_id, topic, "rss-import", rep)
                 rep = {**rep, "fallback": True,
                        "note": "Below the 55 quality bar (or no competitor data) — queued anyway so the cycle always attempts a video. Score kept honest in the report."}
@@ -409,7 +431,7 @@ class Autopilot:
             if (_prof0.get("videos_analyzed") or 0) >= 5 and _prof0.get("best_runtime_bucket_min"):
                 _len_bucket = _prof0["best_runtime_bucket_min"]
                 _mult = {"short<5m": 0.8, "mid5-10m": 1.0, "long>10m": 1.3}.get(_len_bucket, 1.0)
-                _target_min = max(6.0, min(15.0, _target_min * _mult))
+                _target_min = max(10.0, min(18.0, _target_min * _mult))
         except Exception:
             _len_bucket = None
         _beat_words = int(_brand0.get("autopilot_beat_words") or 34)
@@ -432,7 +454,9 @@ class Autopilot:
                 _topic = f"The mystery of {_phr[0]['phrase']}"
                 _premise = ""
             else:
-                _story = research_engine.niche_story_topic(
+                _story = self._brief_story(channel_id, _ch0.get("niche", ""),
+                                           {i.get("topic", "") for i in self.store.list_ideas(channel_id)},
+                                           len(ideas)) or research_engine.niche_story_topic(
                     _ch0.get("niche", ""),
                     {i.get("topic", "") for i in self.store.list_ideas(channel_id)},
                     attempt=len(ideas))

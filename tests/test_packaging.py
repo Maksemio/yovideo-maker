@@ -133,10 +133,15 @@ def test_description_has_no_system_voice():
 
 
 def test_image_prompts_forbid_text():
+    """Regression: the old 'no text, no letters...' negation list PRIMED glyphs
+    at guidance 1.0. Prompts must contain ZERO text-trigger words and end
+    with the positive clean-edges clause."""
     from studio.providers import enhance_image_prompts, TemplateLLM
     out = enhance_image_prompts(["a spaceship on a planet"], "painterly graphic novel style", TemplateLLM())
     p = out[0].lower()
-    assert "no text" in p and "no letters" in p and "no signs" in p and "no writing" in p
+    for trigger in ("no text", "no letters", "no signs", "no writing", "watermark", "graphic novel", "comic illustration"):
+        assert trigger not in p, (trigger, p)
+    assert p.rstrip(", ").endswith("clean empty edges")
 
 
 def test_light_bed_deterministic_and_seed_varied():

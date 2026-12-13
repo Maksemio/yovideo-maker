@@ -320,8 +320,6 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
   const failed = jobs.filter((j: any) => j.state === 'failed' || j.state === 'paused');
   const running = jobs.find((j: any) => j.state === 'running');
   const channel = channels?.find((c: any) => c.id === channelId) || channels?.[0];
-  const [insights, setInsights] = useState<string[]>([]);
-  useEffect(() => { get('/api/analytics').then((a: any) => setInsights((a.insights || []).slice(0, 3))).catch(() => {}); }, []);
   const live = running ? liveJobs?.[running.id] : null;
   const prog = live?.progress || running?.checkpoint?.progress || {};
   const pDone = prog.images_done ?? prog.tts_done ?? prog.render_done;
@@ -329,7 +327,7 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
   return (
     <section>
       <h1>Dashboard</h1>
-      <p className="muted">{channel ? <><strong style={{ color: 'var(--text)' }}>{channel.name}</strong> · {channel.niche || 'no niche set'} · {hardware.chip} ({hardware.tier})</> : 'Set up your channel to begin.'}</p>
+      <p className="muted">{channel ? <><strong style={{ color: 'var(--text)' }}>{channel.name}</strong> · {hardware.chip} ({hardware.tier})</> : 'Set up your channel to begin.'}</p>
 
       {running ? (
         <div className="panel" style={{ borderColor: 'var(--accent)' }}>
@@ -376,13 +374,6 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
             ))}
           </div>
         )}
-      </div>
-
-      <div className="panel">
-        <h2>What the AI studied lately</h2>
-        {insights.length === 0
-          ? <p className="muted small">No insights yet — research runs automatically in the background (competitor feeds, your results). Anything learned shows up here first.</p>
-          : insights.map((x: string, i: number) => <p key={i} className="small">▸ {x}</p>)}
       </div>
 
       {(failed.length > 0) && (
@@ -512,7 +503,8 @@ function IntelligencePanel() {
       <h2>📊 Channel intelligence — auto-study (runs itself)</h2>
       <p className="muted small">Views, CTR and retention are fetched from YouTube automatically after every publish (0h/1h/6h/24h…). Mistakes below come with the exact fix; the studio applies the lessons to the next video.</p>
       {st?.analytics_error && (
-        <p className="small" style={{ color: 'var(--bad)' }}>⚠ YouTube Analytics is blocked: {st.analytics_error} Until then CTR/retention stay blank (views still flow). Steps: Google Cloud Console → enable “YouTube Analytics API” → Settings → YouTube → Disconnect, then Reconnect.</p>
+        <p className="small" style={{ color: 'var(--bad)' }}>⚠ YouTube Analytics blocked (CTR/retention blank; views still flow).{' '}
+          <button type="button" className="btn small" onClick={() => { location.hash = '#/settings'; }}>Fix: enable Analytics API + reconnect →</button></p>
       )}
       {L?.traffic_sources && Object.keys(L.traffic_sources).length > 0 && (
         <p className="muted small">Traffic: {Object.entries(L.traffic_sources).map(([k, v]: any) => `${k} ${v.watch_pct}%`).join(' · ')}</p>
@@ -580,7 +572,6 @@ function AutoStatusCard({ go, now }: any) {
         <strong>Auto mode {st.enabled ? 'ON' : 'OFF'}</strong>
         <div className="muted small">
           {next ? <>Next cycle ≈ {fmtDate(next)}{inSec != null ? ` (in ${fmtDur(inSec)})` : ''}</> : 'No cycle scheduled — open Auto to set one'}
-          {cyc?.config?._last_outcome ? ` · last: ${String(cyc.config._last_outcome).slice(0, 120)}` : ''}
           {best ? ` · 🏆 best: ${best.title} (${best.latest_views} views)` : ''}
         </div>
       </div>
@@ -664,7 +655,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
   const [form, setForm] = useState<any>({
     name: existing?.name || '', niche: existing?.niche || 'Psychological mystery & dark sci-fi stories', language: existing?.language || 'en',
     resolution: existing?.brand_json?.output_resolution || '2560x1440',
-    visual_style: existing?.brand_json?.visual_style || '2D graphic novel dark comic illustration, bold ink outlines, deep blues/teals with amber accents, halftone shading, wide cinematic compositions', voice: existing?.brand_json?.voice || '',
+    visual_style: existing?.brand_json?.visual_style || 'painterly dark story scene, bold ink outlines, deep blues/teals with amber accents, soft textured shading, wide views', voice: existing?.brand_json?.voice || '',
     palette: existing?.brand_json?.palette || '',
     autopilot: false, autoupload: true, visibility: 'private', strict: true,
   });
@@ -731,7 +722,7 @@ function Wizard({ step, setStep, channelId, channels, refresh, go }: any) {
         </>)}
         {step === 2 && (<>
           <h2>Brand &amp; voice</h2>
-          <label className="fl">Visual style bible<input value={form.visual_style} onChange={e => set('visual_style', e.target.value)} placeholder="cinematic digital illustration, warm palette" /></label>
+          <label className="fl">Visual style bible<input value={form.visual_style} onChange={e => set('visual_style', e.target.value)} placeholder="painterly dark story scene, warm palette" /></label>
           <label className="fl">Voice
             <VoiceSelect defaultValue={form.voice} onChange={v => set('voice', v)} /></label>
           <label className="fl">Palette<input value={form.palette} onChange={e => set('palette', e.target.value)} placeholder="#5b8cff, #ffb86b" /></label>
