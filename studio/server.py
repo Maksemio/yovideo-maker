@@ -85,6 +85,18 @@ def _auto_install_models() -> None:
     Default-schedule creation is NOT coupled to this (it always runs)."""
     import sys as _sys
     _ensure_default_schedules()
+    # ESRGAN weights preflight (background, atomic download) — never mid-production
+    try:
+        import threading as _th
+        def _preflight():
+            try:
+                from .providers import preflight_esrgan_weights
+                preflight_esrgan_weights()
+            except Exception:
+                pass
+        _th.Thread(target=_preflight, daemon=True).start()
+    except Exception:
+        pass
     if os.environ.get("STUDIO_AUTO_INSTALL_MODELS", "1") == "0" or "pytest" in _sys.modules:
         return
     try:
@@ -293,21 +305,43 @@ def create_channel(body: ChannelIn, request: Request):
 
 def _run_job(job_id: str):
     try:
-        pipeline.run(job_id)
+        result = pipeline.run(job_id)
+        # If this job came from an autopilot idea (boot-resumed jobs bypass
+        # production_cycle), close the idea loop here so it never strands
+        # in "producing" forever.
+        try:
+            j = store.get_job(job_id)
+            if j and (j.get("payload") or {}).get("autopilot"):
+                for idea in store.list_ideas(j["channel_id"]):
+                    if idea.get("status") == "producing" and idea.get("topic") == (j.get("payload") or {}).get("topic"):
+                        st = "produced" if (result or {}).get("status") == "done" else \
+                            ("queued" if str((result or {}).get("status", "")).startswith("paused") else "failed")
+                        store.update_idea_status(idea["id"], st)
+        except Exception:
+            logger.exception("idea status sync after job %s failed", job_id)
     except Exception:
         # state/error persisted on the job row by the pipeline; log loudly too
         logger.exception("job %s failed", job_id)
 
 
 def _dispatch_queued():
-    """Resume ONLY crash-recovered jobs (max 1) at boot. Other queued jobs
-    stay queued until the scheduler/manual retry picks them — boot must
-    never auto-start a backlog of generations (GPU 100% surprise)."""
-    for jid in (_recovered_ids or [])[:1]:
-        j = store.get_job(jid)
-        if j and j["state"] == "queued":
-            threading.Thread(target=_run_job, args=(jid,), daemon=True).start()
-            logger.info("resuming interrupted job %s", jid)
+    """Resume recovered + queued jobs at boot, serialized by the pipeline
+    production lock (one at a time). Cancelled jobs are never dispatched;
+    the user's cancel button clears the queue, so nothing resurrects
+    against their will."""
+    # stranded producing ideas (job died with server): back to queued
+    try:
+        _job_states = {j["id"]: j["state"] for j in store.list_jobs(limit=200)}
+        for ch in store.list_channels():
+            for idea in store.list_ideas(ch["id"]):
+                if idea.get("status") == "producing":
+                    store.update_idea_status(idea["id"], "queued")
+    except Exception:
+        logger.exception("stranded-idea reset failed")
+    for j in store.list_jobs(limit=200):
+        if j["state"] == "queued":
+            threading.Thread(target=_run_job, args=(j["id"],), daemon=True).start()
+            logger.info("dispatching queued job %s", j["id"])
 
 
 _dispatch_queued()
@@ -828,6 +862,7 @@ def youtube_status():
     yt = YouTubeProvider(store)
     conn = yt.connected()
     return {"connected": conn, "has_client_id": bool(yt.client_id),
+            "analytics_error": store.get_setting("YT_ANALYTICS_ERROR", "") or None,
             "features": "youtube" if conn else "simulator",
             "quota_units_today": int(float(store.get_setting("YT_QUOTA_UNITS", "0") or 0)),
             "quota_date": store.get_setting("YT_QUOTA_DATE", ""),

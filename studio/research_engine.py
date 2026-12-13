@@ -170,6 +170,12 @@ def competitor_velocity(videos: list[dict]) -> dict:
     views/day. Honest empty result when no metrics exist (RSS-only)."""
     from datetime import datetime, timezone
     def vpd(v):
+        _sv = (v.get("raw") or {}).get("velocity_per_day")
+        if _sv is not None:
+            try:
+                return float(_sv)
+            except Exception:
+                pass
         views = (v.get("raw") or {}).get("views")
         pub = v.get("published_at") or ""
         if views is None or not pub:
@@ -396,6 +402,7 @@ def deep_research_report(topic: str, niche: str, tier: str, competitor_videos: l
             "own_history_adjustment": own_adj,
             "own_history_note": own_note,
             "profile_adjustment": profile_adj,
+            "title_patterns": title_patterns(competitor_videos),
         },
         "original_angle_hint": (f"Address '{topic}' through the strongest recurring phrase "
                                 f"('{phrases[0]['phrase'] if phrases else (clusters[0]['term'] if clusters else 'your niche core')}') "
@@ -444,7 +451,7 @@ def discover_competitors(store, channel_id: str, niche: str, yt=None, max_new: i
             return []
         if not YouTubeProvider.quota_ok(store, 700):
             store.log_event("discovery_skipped_quota", "Competitor discovery skipped: daily quota guard", channel_id=channel_id, actor="autopilot")
-            return []
+            return None  # None = skipped (caller must NOT stamp LAST_DISCOVERY)
         own_id = ""
         try:
             own_id = yt.own_channel_id()
@@ -519,6 +526,22 @@ def refresh_competitor_stats(store, channel_id: str, yt=None, per_channel: int =
                                                "tags": st.get("tags"), "source": "youtube-api"})
                 store.add_competitor_snapshot(comp["id"], vid, st.get("views", 0), st.get("likes", 0), st.get("comments", 0))
                 out["videos_updated"] += 1
+            # series velocity (views/day between first/last observation) into raw
+            try:
+                for _v in store.list_competitor_videos(channel_id):
+                    if _v.get("competitor_id") != comp["id"]:
+                        continue
+                    _sv = store.competitor_video_velocity(_v["id"])
+                    if _sv is not None:
+                        store.upsert_competitor_video(comp["id"], _v["external_id"], _v.get("title", ""),
+                                                      _v.get("url", ""), _v.get("published_at", ""),
+                                                      {"velocity_per_day": round(_sv, 1), "source": "series-velocity"})
+            except Exception:
+                pass
+        try:
+            store.set_feature(f"LAST_COMPETITOR_REFRESH:{channel_id}", str(__import__("time").time()))
+        except Exception:
+            pass
         return out
     except Exception:
         return out
@@ -531,7 +554,9 @@ def compute_channel_profile(videos: list[dict], snapshots: list[dict]) -> dict:
     analysis = analyze_performance(videos, snapshots)
     rows = [r for r in analysis["videos"] if r.get("latest_views") is not None]
     profile = {"strong_words": [], "weak_words": [], "videos_analyzed": len(rows),
-               "median_views": None, "best_runtime_bucket_min": None}
+               "median_views": None, "best_runtime_bucket_min": None,
+               "strong_ctr_words": [], "weak_ctr_words": [], "median_ctr_percent": None,
+               "median_retention_pct": None}
     if len(rows) >= 3:
         vals = sorted(r["latest_views"] for r in rows)
         profile["median_views"] = vals[len(vals) // 2]
@@ -553,7 +578,46 @@ def compute_channel_profile(videos: list[dict], snapshots: list[dict]) -> dict:
                 buckets.setdefault(b, []).append(avd / max(1.0, d))
         if buckets:
             profile["best_runtime_bucket_min"] = max(buckets, key=lambda b: sum(buckets[b]) / len(buckets[b]))
+        # CTR-aware words: titles above median CTR vs below (packaging lessons)
+        _ctr_rows = [r for r in rows if r.get("latest_ctr_percent") is not None]
+        if len(_ctr_rows) >= 3:
+            _cs = sorted(r["latest_ctr_percent"] for r in _ctr_rows)
+            _med_ctr = _cs[len(_cs) // 2]
+            profile["median_ctr_percent"] = _med_ctr
+            _hi = [r for r in _ctr_rows if r["latest_ctr_percent"] >= _med_ctr]
+            _lo = [r for r in _ctr_rows if r["latest_ctr_percent"] < 0.6 * _med_ctr]
+            _hiw = _C(w for r in _hi for w in _content_words(r.get("title") or ""))
+            _low = _C(w for r in _lo for w in _content_words(r.get("title") or ""))
+            profile["strong_ctr_words"] = [w for w, n in _hiw.most_common(10) if _low.get(w, 0) == 0][:6]
+            profile["weak_ctr_words"] = [w for w, n in _low.most_common(10) if _hiw.get(w, 0) == 0][:6]
+        _rets = []
+        for r in rows:
+            _d = {v["id"]: (v.get("duration_sec") or 0) for v in videos}.get(r["video_id"], 0)
+            if _d and r.get("latest_avg_view_duration_sec"):
+                _rets.append(100 * r["latest_avg_view_duration_sec"] / _d)
+        if _rets:
+            _rets.sort()
+            profile["median_retention_pct"] = round(_rets[len(_rets) // 2], 1)
     return profile
+
+
+def title_patterns(videos: list[dict]) -> dict:
+    """Packaging patterns from competitor videos: how breakout titles differ
+    from the median (length, digits, questions, curiosity words)."""
+    if not videos:
+        return {}
+    def _feats(titles):
+        if not titles:
+            return {"count": 0}
+        return {"count": len(titles),
+                "avg_len": round(sum(len(t) for t in titles) / len(titles), 1),
+                "digit_share": round(sum(1 for t in titles if any(c.isdigit() for c in t)) / len(titles), 2),
+                "question_share": round(sum(1 for t in titles if "?" in t) / len(titles), 2),
+                "curiosity_share": round(sum(1 for t in titles if any(w in t.lower() for w in
+                    ("secret", "hidden", "never", "impossible", "last", "truth", "forbidden", "unknown"))) / len(titles), 2)}
+    vel = competitor_velocity(videos)
+    bo_titles = [b["title"] for b in vel.get("breakouts", [])]
+    return {"breakouts": _feats(bo_titles), "all": _feats([v.get("title", "") for v in videos])}
 
 
 def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:

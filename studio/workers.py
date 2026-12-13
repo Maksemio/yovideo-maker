@@ -95,8 +95,9 @@ def _image_loop():
                                     ref_image=Path(ref) if ref else None)
                 result = str(out)
             elif method == "upscale":
-                result = str(up.upscale(Path(params["in_path"]), int(params["target_w"]),
-                                        int(params["target_h"]), Path(params["out_path"])))
+                _p = up.upscale(Path(params["in_path"]), int(params["target_w"]),
+                                int(params["target_h"]), Path(params["out_path"]))
+                result = {"path": str(_p), "upscaler": getattr(up, "last_upscaler", up.id)}
             elif method == "upscale_lanczos":
                 result = str(lanczos.upscale(Path(params["in_path"]), int(params["target_w"]),
                                              int(params["target_h"]), Path(params["out_path"])))

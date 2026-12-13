@@ -930,10 +930,45 @@ def _pil_image_size(p: Path) -> tuple[int, int]:
         return im.size
 
 
+def preflight_esrgan_weights(timeout: float = 120.0) -> bool:
+    """Download ESRGAN weights NOW (tmp + atomic rename + timeout), never
+    mid-production. Returns True if weights are present afterwards."""
+    weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus.pth"
+    if weights.exists() and weights.stat().st_size > 10_000_000:
+        return True
+    try:
+        import urllib.request
+        weights.parent.mkdir(parents=True, exist_ok=True)
+        tmp = weights.with_suffix(".pth.part")
+        req = urllib.request.Request(
+            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth")
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+        if tmp.stat().st_size > 10_000_000:
+            tmp.replace(weights)
+            return True
+        tmp.unlink(missing_ok=True)
+        return False
+    except Exception:
+        try:
+            weights.with_suffix(".pth.part").unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
 class RealESRGANUpscaler:
     """AI 4x upscale. Requires the optional `realesrgan` stack; falls back to
-    Lanczos (recorded) when unavailable — never fails the video."""
+    Lanczos (recorded in last_upscaler) when unavailable — never fails the video."""
     id = "realesrgan-x4plus"
+
+    def __init__(self):
+        self._up = None
+        self.last_upscaler = self.id
 
     def upscale(self, image_path: Path, target_w: int, target_h: int, out_path: Path) -> Path:
         try:
@@ -941,6 +976,7 @@ class RealESRGANUpscaler:
             from basicsr.archs.rrdbnet_arch import RRDBNet
             from realesrgan import RealESRGANer
         except Exception:
+            self.last_upscaler = "lanczos-sharpened (ESRGAN unavailable)"
             return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
         try:
             weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus.pth"
@@ -949,15 +985,18 @@ class RealESRGANUpscaler:
                 weights.parent.mkdir(parents=True, exist_ok=True)
                 urllib.request.urlretrieve(
                     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth", weights)
-            device = "mps" if torch.backends.mps.is_available() else "cpu"
-            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
-            up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=256,
-                              half=True, device=device)
-            _, out = up.enhance(str(image_path), outscale=target_w / max(1, _pil_image_size(image_path)[0]))
+            if self._up is None:
+                device = "mps" if torch.backends.mps.is_available() else "cpu"
+                model = RRDBNet(num_in_ch=3, num_sub=23, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
+                self._up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=256,
+                                        half=True, device=device)
+            _, out = self._up.enhance(str(image_path), outscale=target_w / max(1, _pil_image_size(image_path)[0]))
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out.save(out_path)
+            self.last_upscaler = self.id
             return out_path
         except Exception:
+            self.last_upscaler = "lanczos-sharpened (ESRGAN failed)"
             return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
 
 
@@ -1287,11 +1326,11 @@ class LLMWorkerProvider:
     def write_script(self, topic, niche, target_minutes, context="", language="English"):
         return _get_worker("llm").request("write_script", {**self._params(), "topic": topic, "niche": niche,
                                                            "target_minutes": target_minutes, "context": context,
-                                                           "language": language})
+                                                           "language": language}, timeout=900)
 
     def generate_text(self, prompt, max_tokens=2048):
         return _get_worker("llm").request("generate_text", {**self._params(), "prompt": prompt,
-                                                           "max_tokens": max_tokens})
+                                                           "max_tokens": max_tokens}, timeout=600)
 
     def unload(self):
         kill_worker("llm")
@@ -1306,12 +1345,16 @@ class ImageWorkerProvider:
     def generate(self, prompt, out_path, width=1024, height=576, seed=None, ref_image=None):
         _get_worker("image").request("generate", {"prompt": prompt, "model_id": self.model_id, "out_path": str(out_path),
                                                   "width": width, "height": height, "seed": seed,
-                                                  "ref_image": str(ref_image) if ref_image else None})
+                                                  "ref_image": str(ref_image) if ref_image else None}, timeout=600)
         return Path(out_path)
 
     def upscale(self, in_path, target_w, target_h, out_path):
-        return Path(_get_worker("image").request("upscale", {"in_path": str(in_path), "target_w": target_w,
-                                                             "target_h": target_h, "out_path": str(out_path)}))
+        _r = _get_worker("image").request("upscale", {"in_path": str(in_path), "target_w": target_w,
+                                                      "target_h": target_h, "out_path": str(out_path)}, timeout=600)
+        if isinstance(_r, dict):
+            self.last_upscaler = _r.get("upscaler", "unknown")
+            return Path(_r.get("path", out_path))
+        return Path(_r)
 
     def unload(self):
         kill_worker("image")

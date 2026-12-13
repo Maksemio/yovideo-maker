@@ -87,7 +87,7 @@ def test_discovery_quota_guard():
     ch = st.create_channel("Mine", niche="science fiction mystery stories")
     st.set_setting("YT_QUOTA_DATE", __import__("datetime").date.today().isoformat())
     st.set_setting("YT_QUOTA_UNITS", "9900")
-    assert discover_competitors(st, ch["id"], "science fiction mystery stories", yt=FakeYT(st)) == []
+    assert discover_competitors(st, ch["id"], "science fiction mystery stories", yt=FakeYT(st)) is None  # None = quota-skipped (no stamp)
 
 
 def test_quota_ok_reserves_upload():

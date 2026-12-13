@@ -20,6 +20,12 @@ from pathlib import Path
 
 logger = logging.getLogger("yovideo.publishing")
 
+
+class AnalyticsBlocked(RuntimeError):
+    """YouTube Analytics API unavailable (403): user must enable the API in
+    Google Cloud Console and reconnect. Surfaced loudly, never swallowed."""
+    pass
+
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
           "https://www.googleapis.com/auth/youtube.readonly",
           "https://www.googleapis.com/auth/yt-analytics.readonly"]
@@ -217,11 +223,21 @@ class YouTubeProvider:
         return tok["access_token"]
 
     @staticmethod
+    def _quota_day() -> str:
+        """YouTube quota resets at midnight Pacific — match Google exactly."""
+        try:
+            from zoneinfo import ZoneInfo
+            import datetime as _dt
+            return _dt.datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+        except Exception:
+            import datetime as _dt
+            return _dt.date.today().isoformat()
+
+    @staticmethod
     def _quota_add(store, units: int):
         """Daily YouTube quota estimate (default project limit ~10,000/day;
         an upload costs ~1,600 units, thumbnails/analytics far less)."""
-        import datetime as _dt
-        today = _dt.date.today().isoformat()
+        today = YouTubeProvider._quota_day()
         if store.get_setting("YT_QUOTA_DATE", "") != today:
             store.set_setting("YT_QUOTA_DATE", today)
             store.set_setting("YT_QUOTA_UNITS", "0")
@@ -230,8 +246,7 @@ class YouTubeProvider:
 
     @staticmethod
     def quota_today(store) -> int:
-        import datetime as _dt
-        if store.get_setting("YT_QUOTA_DATE", "") != _dt.date.today().isoformat():
+        if store.get_setting("YT_QUOTA_DATE", "") != YouTubeProvider._quota_day():
             return 0
         return int(float(store.get_setting("YT_QUOTA_UNITS", "0") or 0))
 
@@ -329,7 +344,10 @@ class YouTubeProvider:
 
     def fetch_own_video_analytics(self, external_id: str, days: int = 30) -> dict:
         """Per-video Analytics (1 unit): views, impressions, CTR, avg view
-        duration — the metrics that actually teach packaging/retention."""
+        duration, watch minutes, likes/comments/shares, subs gained — ALL
+        the metrics YouTube Studio exposes for one video. Raises
+        AnalyticsBlocked on 403 so callers can surface the fix loudly
+        instead of silently storing ctr=None forever."""
         import httpx, datetime as _dt
         end = _dt.date.today()
         start = end - _dt.timedelta(days=days)
@@ -338,10 +356,18 @@ class YouTubeProvider:
                 r = c.get("https://youtubeanalytics.googleapis.com/v2/reports",
                           params={"ids": "channel==MINE", "startDate": start.isoformat(), "endDate": end.isoformat(),
                                   "filters": f"video=={external_id}",
-                                  "metrics": "views,impressions,impressionsCTR,averageViewDuration,estimatedMinutesWatched"},
+                                  "metrics": "views,impressions,impressionsCTR,averageViewDuration,estimatedMinutesWatched,"
+                                             "likes,comments,shares,subscribersGained,subscribersLost"},
                           headers={"Authorization": f"Bearer {self._access_token()}"})
+                if r.status_code == 403:
+                    raise AnalyticsBlocked(
+                        "YouTube Analytics API returned 403 (API not enabled in your Google project "
+                        "and/or token lacks yt-analytics.readonly scope). Fix: enable 'YouTube Analytics API' "
+                        "in Google Cloud Console, then Settings → YouTube → Disconnect + Reconnect.")
                 r.raise_for_status()
                 rows = r.json().get("rows") or []
+        except AnalyticsBlocked:
+            raise
         except Exception as e:
             logger.warning("own-video analytics failed for %s: %s", external_id, e)
             return {}
@@ -349,8 +375,39 @@ class YouTubeProvider:
         if not rows:
             return {}
         v = rows[0]
-        return {"views": v[0], "impressions": v[1], "ctr_percent": round(float(v[2]), 2),
-                "avg_view_duration_sec": float(v[3]), "estimated_minutes_watched": v[4]}
+        _pad = list(v) + [0] * (9 - len(v))
+        return {"views": _pad[0], "impressions": _pad[1], "ctr_percent": round(float(_pad[2]), 2),
+                "avg_view_duration_sec": float(_pad[3]), "estimated_minutes_watched": _pad[4],
+                "likes": _pad[5], "comments": _pad[6], "shares": _pad[7],
+                "subscribers_gained": _pad[8] if len(_pad) > 8 else 0,
+                "subscribers_lost": _pad[9] if len(_pad) > 9 else 0}
+
+    def fetch_traffic_sources(self, days: int = 28) -> dict:
+        """Channel traffic-source split (1 unit): which surfaces bring views
+        (suggested/browse/search/external) — teaches title vs SEO emphasis."""
+        import httpx, datetime as _dt
+        end = _dt.date.today()
+        start = end - _dt.timedelta(days=days)
+        try:
+            with httpx.Client(timeout=60) as c:
+                r = c.get("https://youtubeanalytics.googleapis.com/v2/reports",
+                          params={"ids": "channel==MINE", "startDate": start.isoformat(), "endDate": end.isoformat(),
+                                  "dimensions": "trafficSourceType",
+                                  "metrics": "views,estimatedMinutesWatched,subscribersGained"},
+                          headers={"Authorization": f"Bearer {self._access_token()}"})
+                if r.status_code == 403:
+                    raise AnalyticsBlocked("YouTube Analytics API 403 (enable API + reconnect)")
+                r.raise_for_status()
+                rows = r.json().get("rows") or []
+        except AnalyticsBlocked:
+            raise
+        except Exception as e:
+            logger.warning("traffic sources fetch failed: %s", e)
+            return {}
+        self._quota_add(self.store, 1)
+        total = sum(float(r[1]) for r in rows) or 1.0
+        return {str(r[0]): {"views": r[1], "watch_pct": round(100 * float(r[1]) / total, 1),
+                            "subscribers_gained": r[3] if len(r) > 3 else 0} for r in rows}
 
     def fetch_analytics(self, days: int = 28) -> dict:
         """Real YouTube Analytics (channel totals, last `days`). Raises on failure."""

@@ -105,16 +105,35 @@ def test_production_crash_is_recorded_attempt_with_error_outcome(tmp_path):
     assert jobs and jobs[0]["payload"].get("autopilot") is True  # failed job is on record
 
 
-def test_recorded_attempt_advances_clock(tmp_path):
+def test_transient_pause_does_not_consume_slot(tmp_path):
+    """New stamp semantics: paused/error attempts must NOT stamp last_run_at
+    (that silently ate a whole day). They set _retry_at backoff instead;
+    a completed attempt stamps normally."""
     store = Store(tmp_path)
     ch = store.create_channel("Ok Chan", niche="dark sci-fi mystery stories")
     store.set_feature("AUTOPILOT_ENABLED", "1")
     sched = store.upsert_schedule(ch["id"], "cycle", {"interval_days": 1, "hour": 0, "minute": 0}, enabled=True)
 
-    def fake(job_id):
+    def fake_paused(job_id):
         return {"status": "paused_models", "video_id": None}
 
-    Autopilot(store).tick(fake)
+    Autopilot(store).tick(fake_paused)
+    after = store.get_schedule(sched["id"])
+    assert after["last_run_at"] is None, "paused attempt must not consume the day's slot"
+    assert after["config"].get("_retry_at"), "transient failure must schedule a retry backoff"
+
+    def fake_done(job_id):
+        job = store.get_job(job_id)
+        vid = store.create_video(ch["id"], job_id, job["payload"]["topic"])
+        store.update_video(vid, status="rendered_qc_pass", quality_score=100,
+                           metadata={"publish_ready": True, "qc": {"verdict": "pass"}})
+        store.update_job(job_id, state="done")
+        return {"status": "done", "video_id": vid}
+
+    # clear backoff so the slot is due again immediately
+    cfg = {k: v for k, v in after["config"].items() if k != "_retry_at"}
+    store.upsert_schedule(ch["id"], "cycle", cfg, enabled=True)
+    Autopilot(store).tick(fake_done)
     assert store.get_schedule(sched["id"])["last_run_at"] is not None
 
 

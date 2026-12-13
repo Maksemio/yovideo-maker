@@ -95,18 +95,36 @@ _TITLE_CURIO = ("secret", "hidden", "never", "impossible", "last", "discovered",
                 "vanished", "missing", "forbidden", "unknown", "silent", "whisper")
 
 
-def score_title_candidate(t: str) -> float:
-    """Packaging score: curiosity + specificity - verbosity. Deterministic."""
+def score_title_candidate(t: str, profile: dict | None = None, patterns: dict | None = None) -> float:
+    """Packaging score: curiosity + specificity - verbosity, adjusted by the
+    learned ChannelProfile (words that historically win CTR on THIS channel)
+    and competitor title patterns. Deterministic."""
     tl = (t or "").lower()
     score = 0.0
     score += 3.0 * sum(1 for w in _TITLE_CURIO if w in tl)
-    score += 2.0 if any(ch.isdigit() for ch in tl) else 0.0
-    score += 1.5 if ("?" in (t or "")) else 0.0
+    _has_digit = any(ch.isdigit() for ch in tl)
+    _has_q = "?" in (t or "")
+    score += 2.0 if _has_digit else 0.0
+    score += 1.5 if _has_q else 0.0
     score += 1.0 if 25 <= len(t or "") <= 60 else 0.0
     if len(t or "") > 70:
         score -= 2.0
     if len(t or "") > 90:
         score -= 3.0
+    if profile:
+        _words_t = set(tl.replace("'", " ").replace(":", " ").split())
+        _strong = {str(w).lower() for w in (profile.get("strong_words") or []) + (profile.get("strong_ctr_words") or [])}
+        _weak = {str(w).lower() for w in (profile.get("weak_words") or []) + (profile.get("weak_ctr_words") or [])}
+        score += 2.0 * len(_words_t & _strong)
+        score -= 1.5 * len(_words_t & _weak)
+    if patterns:
+        _bo = patterns.get("breakouts") or {}
+        if _bo.get("digit_share", 0) > 0.3 and _has_digit:
+            score += 1.5
+        if _bo.get("question_share", 0) > 0.3 and _has_q:
+            score += 1.5
+        if _bo.get("curiosity_share", 0) > 0.4:
+            score += 1.0 * sum(1 for w in _TITLE_CURIO if w in tl)
     return score
 
 
@@ -563,6 +581,16 @@ class ProductionPipeline:
                         _ctx_parts.append(f"Story premise to realise faithfully: {_rc['premise']}")
                     if _ev.get("own_history_note"):
                         _ctx_parts.append(f"Channel history: {_ev['own_history_note']}.")
+                    try:
+                        import json as _js
+                        _prof = _js.loads(self.store.feature(f"CHANNEL_PROFILE:{job['channel_id']}", "") or "{}")
+                        if _prof.get("median_retention_pct") is not None and _prof["median_retention_pct"] < 35:
+                            _ctx_parts.append(f"Viewers drop early on this channel (median retention {_prof['median_retention_pct']}%). "
+                                              "Open with the central mystery in the first 30 seconds — no slow setup, no greeting.")
+                        if _prof.get("strong_ctr_words"):
+                            _ctx_parts.append(f"Title words that historically earn clicks here: {', '.join(_prof['strong_ctr_words'][:6])}.")
+                    except Exception:
+                        pass
                 _research_ctx = "\n".join(_ctx_parts)
                 _lang_codes = {"en": "English", "es": "Spanish", "de": "German", "fr": "French",
                                "it": "Italian", "pt": "Portuguese", "hi": "Hindi", "ja": "Japanese",
@@ -860,8 +888,13 @@ class ProductionPipeline:
                         prov.ProceduralImageProvider().generate(prompt, img_path, width=target_w, height=target_h)
                     else:
                         upscaler.upscale(raw_path, target_w, target_h, img_path)
-                        gen_info["upscaler"] = getattr(upscaler, "id", "?")
-                except Exception:
+                        gen_info["upscaler"] = getattr(upscaler, "last_upscaler", None) or getattr(upscaler, "id", "?")
+                        if "lanczos" in str(gen_info["upscaler"]) and "ESRGAN" not in str(gen_info["upscaler"]):
+                            _d = f"AI upscale unavailable at 2K (used {gen_info['upscaler']})"
+                            if _d not in degraded:
+                                degraded.append(_d)
+                except Exception as _ue:
+                    degraded.append(f"upscale to 2K failed ({_ue}); native gen size used")
                     img_path = raw_path
                 self.store.add_asset(video_id, "image", str(img_path), sc["index"],
                                      {"provider": prov_used, "prompt": prompt, **gen_info})
@@ -1136,11 +1169,15 @@ class ProductionPipeline:
             # YouTube thumbnails: always 1280x720 (<2MB limit) regardless of video res
             thumbs = _rm.make_thumbnail_variants(title, stills, vdir / "thumbnails", 1280, 720) \
                 if hasattr(_rm, "make_thumbnail_variants") else []
-            thumb = thumbs[0] if thumbs else render_mod.make_thumbnail(title, vdir / "thumbnail.png", 1280, 720)
+            # Thumbnail rotation: cycle the primary variant per published video
+            # so CTR data can eventually teach which still style wins.
+            _pub_count = len([v for v in self.store.list_videos(limit=200) if v.get("published_at")])
+            _thumb_variant = (_pub_count % len(thumbs)) if thumbs else 0
+            thumb = thumbs[_thumb_variant] if thumbs else render_mod.make_thumbnail(title, vdir / "thumbnail.png", 1280, 720)
             final_thumb = vdir / "thumbnail.png"
             if thumbs:
                 import shutil as _sh2
-                _sh2.copyfile(thumbs[0], final_thumb)
+                _sh2.copyfile(thumbs[_thumb_variant], final_thumb)
                 thumb = final_thumb
             for th in thumbs:
                 self.store.add_asset(video_id, "thumbnail", str(th), None, {"provider": "thumbnail-studio"})
@@ -1152,7 +1189,15 @@ class ProductionPipeline:
                       f"Understanding {title} — The Core Pattern",
                       f"{title}, Explained Properly"])
             _cand = list(dict.fromkeys(c for c in _cand if c))
-            _cand.sort(key=score_title_candidate, reverse=True)
+            _prof_now = {}
+            _patterns_now = None
+            try:
+                import json as _js2
+                _prof_now = _js2.loads(self.store.feature(f"CHANNEL_PROFILE:{job['channel_id']}", "") or "{}")
+                _patterns_now = (_rc or {}).get("evidence", {}).get("title_patterns") if isinstance(_rc, dict) else None
+            except Exception:
+                _prof_now, _patterns_now = {}, None
+            _cand.sort(key=lambda c: score_title_candidate(c, _prof_now, _patterns_now), reverse=True)
             metadata = {
                 "title_options": _cand,
                 "description": build_description(
@@ -1175,6 +1220,7 @@ class ProductionPipeline:
                 "publish_ready": metadata_publish_ready,
                 "degraded_reasons": degraded,
                 "thumbnails": [str(t) for t in thumbs],
+                "thumbnail_variant": _thumb_variant,
                 "note": "publish_ready requires QC v2 pass + no unresolved fact flags + real narration.",
             }
             self.store.update_video(

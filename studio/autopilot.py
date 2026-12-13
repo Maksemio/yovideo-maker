@@ -113,17 +113,28 @@ def _cycle_next(cfg: dict, last_run_at: float | None, now: float) -> float:
     if last_run_at is None:
         cand = lt.replace(hour=hour, minute=minute, second=0, microsecond=0)
         return cand.timestamp() if cand.timestamp() > now else cand.timestamp() + 86400
+    # Anchor to the scheduled SLOT DATE, not the finish time: a run finishing
+    # after midnight must still catch today's slot (old math skipped a day).
     last_dt = _dt.datetime.fromtimestamp(last_run_at)
-    cand = (last_dt + _dt.timedelta(days=days)).replace(hour=hour, minute=minute, second=0, microsecond=0)
-    cts = cand.timestamp()
-    if cts <= last_run_at:
-        cts += days * 86400
-    return cts
+    base_date = last_dt.date()
+    if last_dt.hour * 60 + last_dt.minute < hour * 60 + minute:
+        base_date = base_date - _dt.timedelta(days=1)  # finished before today's slot: next is base+days
+    for fwd in range(0, days + 2):
+        d = base_date + _dt.timedelta(days=fwd)
+        if (d - base_date).days % days != 0:
+            continue
+        cand = _dt.datetime(d.year, d.month, d.day, hour, minute).timestamp()
+        if cand > last_run_at and fwd > 0:
+            return cand
+    return last_run_at + days * 86400
 
 
 def schedule_due(cfg: dict, last_run_at: float | None, now: float | None = None) -> bool:
     now = now or time.time()
     cfg = cfg or {}
+    _retry_at = cfg.get("_retry_at")
+    if _retry_at and now < float(_retry_at):
+        return False  # transient-failure backoff: slot NOT consumed, retry later
     if cfg.get("mode") == "weekdays":
         return _weekdays_due(cfg, last_run_at, now)
     if "interval_days" in cfg or cfg.get("mode") == "cycle":
@@ -185,6 +196,14 @@ class Autopilot:
         """Discover competitors (weekly) + poll RSS + refresh API stats;
         auto-create ideas from evidence-ranked seeds."""
         results = []
+        # Fresh profile BEFORE scoring (learning from the last cycle applies now)
+        try:
+            _prof_now = research_engine.compute_channel_profile(
+                self.store.list_videos(limit=200), self.store.list_snapshots())
+            if _prof_now.get("videos_analyzed"):
+                self.store.set_feature(f"CHANNEL_PROFILE:{channel_id}", research_engine.json.dumps(_prof_now))
+        except Exception as e:
+            logger.warning("pre-research profile refresh failed: %s", e)
         # Weekly auto-discovery (quota-guarded inside): zero competitors is
         # no longer a permanent blind spot.
         try:
@@ -192,7 +211,8 @@ class Autopilot:
             _last_disc = float(self.store.feature(f"LAST_DISCOVERY:{channel_id}", "0") or 0)
             if time.time() - _last_disc > 6 * 86400:
                 _added = research_engine.discover_competitors(self.store, channel_id, _ch0.get("niche", ""))
-                self.store.set_feature(f"LAST_DISCOVERY:{channel_id}", str(time.time()))
+                if _added is not None:  # None = quota-skipped; retry next cycle, don't stamp
+                    self.store.set_feature(f"LAST_DISCOVERY:{channel_id}", str(time.time()))
                 if _added:
                     results.append({"discovered": len(_added)})
         except Exception as e:
@@ -312,13 +332,34 @@ class Autopilot:
                     by_ext = _yt.fetch_video_stats(list(ext_ids.keys()))
                     api_stats = {ext_ids[e]: s for e, s in by_ext.items() if e in ext_ids}
                     # CTR/retention per video (what packaging actually learns from)
+                    from .publishing import AnalyticsBlocked
+                    _analytics_blocked = False
                     for _ext, _vid in ext_ids.items():
                         try:
                             _an = _yt.fetch_own_video_analytics(_ext)
                             if _an:
                                 api_stats[_vid] = {**(api_stats.get(_vid) or {}), **_an}
+                                for _snap in self.store.list_snapshots(_vid):
+                                    if (_snap.get("metrics") or {}).get("ctr_percent") is None and _an.get("ctr_percent") is not None:
+                                        self.store.update_snapshot_metrics(_vid, _snap["checkpoint"], _an)
+                        except AnalyticsBlocked as _ab:
+                            _analytics_blocked = True
+                            _today = time.strftime("%Y-%m-%d")
+                            if self.store.get_setting("YT_ANALYTICS_ERROR_DATE", "") != _today:
+                                self.store.set_setting("YT_ANALYTICS_ERROR", str(_ab)[:300])
+                                self.store.set_setting("YT_ANALYTICS_ERROR_DATE", _today)
+                                self.store.log_event("analytics_blocked", f"YouTube Analytics unavailable: {_ab}",
+                                                     channel_id=channel_id, actor="autopilot")
                         except Exception:
                             pass
+                    if not _analytics_blocked:
+                        self.store.set_setting("YT_ANALYTICS_ERROR", "")
+                    try:
+                        _ts = _yt.fetch_traffic_sources()
+                        if _ts:
+                            self.store.set_feature(f"TRAFFIC_SOURCES:{channel_id}", research_engine.json.dumps(_ts))
+                    except Exception:
+                        pass
         except Exception as e:
             logger.warning("YouTube stats fetch failed (local placeholders will be used): %s", e)
             api_stats = {}
@@ -362,6 +403,15 @@ class Autopilot:
         _ch0 = self.store.get_channel(channel_id) or {}
         _brand0 = _ch0.get("brand_json") if isinstance(_ch0.get("brand_json"), dict) else {}
         _target_min = float(_brand0.get("autopilot_target_minutes") or 10.0)
+        _len_bucket = None
+        try:
+            _prof0 = self._channel_profile(channel_id)
+            if (_prof0.get("videos_analyzed") or 0) >= 5 and _prof0.get("best_runtime_bucket_min"):
+                _len_bucket = _prof0["best_runtime_bucket_min"]
+                _mult = {"short<5m": 0.8, "mid5-10m": 1.0, "long>10m": 1.3}.get(_len_bucket, 1.0)
+                _target_min = max(6.0, min(15.0, _target_min * _mult))
+        except Exception:
+            _len_bucket = None
         _beat_words = int(_brand0.get("autopilot_beat_words") or 34)
         ideas = [i for i in self.store.list_ideas(channel_id) if i.get("status") == "queued"]
         ideas.sort(key=lambda i: -(i.get("score") or 0))
@@ -409,6 +459,7 @@ class Autopilot:
                 # fallback attempts bypass ONLY the weak-idea/niche gates
                 # (guaranteed attempt); every other honesty gate still applies.
                 "force": False, "force_gates": bool(_fallback), "fallback_attempt": bool(_fallback),
+                "learning_length_bucket": _len_bucket,
                 "autopilot": True, "deep_score": idea.get("score"),
                 "research_context": idea.get("report") or {}},
                 idempotency_key=f"autopilot-{idea['id']}")
@@ -423,7 +474,13 @@ class Autopilot:
                 self.store.update_idea_status(idea["id"], "queued")
                 return {"cycle": "production", "idea_id": idea["id"], "job_id": job["id"],
                         "result_status": "error", "fallback": _fallback, "error": str(e)[:300]}
-            self.store.update_idea_status(idea["id"], "produced" if result.get("status") == "done" else "failed")
+            _rs = result.get("status") or ""
+            if _rs == "done":
+                self.store.update_idea_status(idea["id"], "produced")
+            elif _rs.startswith("paused") or _rs in ("cancelled", "error"):
+                self.store.update_idea_status(idea["id"], "queued")  # transient: retry next cycle
+            else:
+                self.store.update_idea_status(idea["id"], "failed")
             pub = None
             if result.get("status") == "done" and result.get("video_id"):
                 v = self.store.get_video(result["video_id"])
@@ -534,7 +591,14 @@ class Autopilot:
                 "working": _working[:4],
                 "median_ctr_percent": _med_ctr,
                 "competitor_context": _comp_ctx,
+                "traffic_sources": {},
             }
+            try:
+                _ts_raw = self.store.feature(f"TRAFFIC_SOURCES:{channel_id}", "")
+                if _ts_raw:
+                    learning["traffic_sources"] = research_engine.json.loads(_ts_raw)
+            except Exception:
+                pass
         except Exception as e:
             logger.warning("learning analysis failed: %s", e)
         exps = self.store.list_experiments(channel_id)
@@ -548,6 +612,7 @@ class Autopilot:
                 "queue": {"ideas_queued": len(ideas),
                           "best_idea": ({"topic": best["topic"], "score": best.get("score")} if best else None)},
                 "learning": learning,
+                "analytics_error": self.store.get_setting("YT_ANALYTICS_ERROR", "") or None,
                 "experiments_decided": sum(1 for e in exps if e.get("decision"))}
 
     def tick(self, pipeline_run=None, force: bool = False) -> dict:
@@ -556,15 +621,49 @@ class Autopilot:
         order so freshly researched ideas can be produced immediately.
         Lock-guarded: a second concurrent tick returns {busy} instead of
         double-running productions."""
-        SCHEDULER_STATE["last_tick_at"] = round(time.time(), 1)
-        SCHEDULER_STATE["ticks"] += 1
         if not self._tick_lock.acquire(blocking=False):
             SCHEDULER_STATE["note"] = "busy: a cycle is already running"
             return {"busy": True, "note": "cycles already running — watch the cards update"}
+        SCHEDULER_STATE["last_tick_at"] = round(time.time(), 1)
+        SCHEDULER_STATE["ticks"] += 1
         try:
             return self._tick_locked(pipeline_run, force)
         finally:
             self._tick_lock.release()
+
+    def _retry_pending_publishes(self, limit: int = 3) -> int:
+        """Publish outbox: videos that rendered + passed QC but whose upload
+        was quota-blocked or errored get retried every tick (quota permitting)
+        instead of being forgotten. QC-blocked videos are NOT retried."""
+        retried = 0
+        try:
+            from .publishing import publish_video
+            for v in self.store.list_videos(limit=200):
+                if retried >= limit:
+                    break
+                if v.get("status") != "rendered_qc_pass":
+                    continue
+                meta = v.get("metadata") or {}
+                if not meta.get("publish_ready"):
+                    continue
+                recs = self.store.list_publish_records(v["id"])
+                if any(r["status"] in ("uploaded", "simulated") for r in recs):
+                    continue
+                if any(r["status"] == "blocked_qc" for r in recs):
+                    continue  # QC gate: never auto-retry
+                try:
+                    res = publish_video(self.store, v)
+                except Exception as e:
+                    logger.warning("publish outbox retry failed for %s: %s", v["id"][:8], e)
+                    continue
+                if res.get("status") in ("uploaded", "simulated"):
+                    retried += 1
+                    self.store.log_event("publish_retried",
+                                         f"Outbox publish succeeded: {v.get('title') or v.get('topic')} ({res.get('status')})",
+                                         channel_id=v.get("channel_id"), video_id=v["id"], actor="autopilot")
+        except Exception as e:
+            logger.warning("publish outbox sweep failed: %s", e)
+        return retried
 
     def _tick_locked(self, pipeline_run=None, force: bool = False) -> dict:
         out = {}
@@ -575,6 +674,7 @@ class Autopilot:
         if self.store.feature("AUTOPILOT_ENABLED", "0") != "1" and force:
             # explicit user command overrides the enabled flag for this run only
             out["_note"] = "autopilot is OFF — running once because you pressed Do all steps now"
+        self._retry_pending_publishes()
         now = time.time()
         order = {"cycle": 0, "research": 1, "production": 2, "snapshots": 3}
         for ch in self.store.list_channels():
@@ -594,19 +694,33 @@ class Autopilot:
                 # work: a crash still advanced the clock a full interval and
                 # the failure vanished). On exception last_run_at stays put,
                 # so the next tick retries instead of waiting days.
+                _transient = False
                 try:
                     result = self.run_one(sched, ch["id"], pipeline_run)
                     out[f"{kind}:{ch['id']}"] = result
                     outcome = self._friendly_outcome(kind, result)
-                    self.store.touch_schedule(sched["id"])
+                    # Stamp ONLY on a recorded non-transient attempt. Paused /
+                    # error results keep the slot unconsumed and back off 15m.
+                    _rs = (result.get("production") or {}).get("result_status") or result.get("result_status")
+                    _has_err = bool(result.get("error")) or bool((result.get("production") or {}).get("error")) \
+                        or bool((result.get("research") or {}).get("error"))
+                    if _has_err or (isinstance(_rs, str) and (_rs.startswith("paused") or _rs == "error")):
+                        _transient = True
+                    else:
+                        self.store.touch_schedule(sched["id"])
                 except Exception as e:
                     logger.exception("cycle %s crashed", kind)
                     SCHEDULER_STATE["last_error"] = f"{kind}: {e}"[:200]
                     out[f"{kind}:{ch['id']}"] = {"error": str(e)}
                     outcome = f"error: {e}"[:300]
+                    _transient = True
                 # persist outcome for the UI (last outcome per schedule)
                 try:
                     cfg2 = {**cfg, "_last_outcome": outcome, "_last_at": round(now, 1)}
+                    if _transient:
+                        cfg2["_retry_at"] = round(now + 900, 1)  # 15-min backoff, slot unconsumed
+                    else:
+                        cfg2.pop("_retry_at", None)
                     self.store.upsert_schedule(ch["id"], kind, cfg2, enabled=bool(sched.get("enabled")))
                 except Exception:
                     logger.exception("failed to persist cycle outcome for %s", kind)

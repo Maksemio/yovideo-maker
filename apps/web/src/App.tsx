@@ -317,7 +317,7 @@ export default function App() {
 /* ================= Overview ================= */
 function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, liveJobs, channelId, channels }: any) {
   const done = videos.filter((v: any) => v.status === 'rendered_qc_pass').length;
-  const failed = jobs.filter((j: any) => j.state === 'failed');
+  const failed = jobs.filter((j: any) => j.state === 'failed' || j.state === 'paused');
   const running = jobs.find((j: any) => j.state === 'running');
   const channel = channels?.find((c: any) => c.id === channelId) || channels?.[0];
   const [insights, setInsights] = useState<string[]>([]);
@@ -492,6 +492,7 @@ function ModelsInstalling() {
 }
 
 function IntelligencePanel() {
+  // analytics_error banner injected below via st.analytics_error (see render)
   const [st, setSt] = useState<any>(null);
   useEffect(() => {
     let stop = false;
@@ -510,6 +511,12 @@ function IntelligencePanel() {
     <div className="panel">
       <h2>📊 Channel intelligence — auto-study (runs itself)</h2>
       <p className="muted small">Views, CTR and retention are fetched from YouTube automatically after every publish (0h/1h/6h/24h…). Mistakes below come with the exact fix; the studio applies the lessons to the next video.</p>
+      {st?.analytics_error && (
+        <p className="small" style={{ color: 'var(--bad)' }}>⚠ YouTube Analytics is blocked: {st.analytics_error} Until then CTR/retention stay blank (views still flow). Steps: Google Cloud Console → enable “YouTube Analytics API” → Settings → YouTube → Disconnect, then Reconnect.</p>
+      )}
+      {L?.traffic_sources && Object.keys(L.traffic_sources).length > 0 && (
+        <p className="muted small">Traffic: {Object.entries(L.traffic_sources).map(([k, v]: any) => `${k} ${v.watch_pct}%`).join(' · ')}</p>
+      )}
       {perf.length === 0 ? (
         <p className="muted small">No performance data yet — the first snapshot lands minutes after the next publish. Nothing for you to do.</p>
       ) : (

@@ -24,6 +24,7 @@ dev = ["pytest>=8.0"]
 mlx = ["mlx-lm>=0.19"]
 kokoro = ["kokoro>=0.9", "soundfile>=0.12"]
 diffusers = ["diffusers>=0.30", "transformers>=4.40", "accelerate>=0.30"]
+upscale = ["realesrgan", "basicsr"]
 whisper = ["mlx-whisper>=0.4"]
 
 [project.scripts]

@@ -228,7 +228,16 @@ class Store:
             existing = self.conn.execute(
                 "SELECT id FROM jobs WHERE idempotency_key=?", (idempotency_key,)).fetchone()
             if existing:
-                return self.get_job(existing["id"])  # idempotent: never poison-pill
+                _ex = self.get_job(existing["id"])
+                if _ex and _ex.get("state") in ("cancelled", "failed", "paused"):
+                    # Poison-pill guard: a dead job must never block its idea
+                    # forever — reset to queued (checkpoint preserved for resume)
+                    self.conn.execute(
+                        "UPDATE jobs SET state='queued', error=NULL, updated_at=? WHERE id=?",
+                        (time.time(), existing["id"]))
+                    self.conn.commit()
+                    _ex = self.get_job(existing["id"])
+                return _ex  # idempotent: never poison-pill
         jid = uuid.uuid4().hex[:16]
         now = time.time()
         self.conn.execute(
@@ -568,6 +577,24 @@ class Store:
                           (sid, video_id, checkpoint, json.dumps(metrics), source, time.time()))
         self.conn.commit()
         return sid
+
+    def update_snapshot_metrics(self, video_id: str, checkpoint: str, merge: dict) -> bool:
+        """Merge fresh metrics (e.g. CTR once Analytics unlocks) into an
+        existing checkpoint instead of leaving it permanently blank."""
+        row = self.conn.execute(
+            "SELECT metrics FROM performance_snapshots WHERE video_id=? AND checkpoint=?",
+            (video_id, checkpoint)).fetchone()
+        if not row:
+            return False
+        try:
+            cur = json.loads(row[0] or "{}")
+        except Exception:
+            cur = {}
+        cur.update({k: v for k, v in (merge or {}).items() if v is not None})
+        self.conn.execute("UPDATE performance_snapshots SET metrics=? WHERE video_id=? AND checkpoint=?",
+                          (json.dumps(cur), video_id, checkpoint))
+        self.conn.commit()
+        return True
 
     def list_snapshots(self, video_id: str | None = None) -> list[dict]:
         rows = (self.conn.execute("SELECT * FROM performance_snapshots WHERE video_id=? ORDER BY created_at", (video_id,)).fetchall()
