@@ -576,6 +576,9 @@ class ProductionPipeline:
                 try:
                     script = _write(topic, niche, target_minutes)
                 except Exception as e:
+                    _cur = self.store.get_job(job_id)
+                    if _cur and _cur.get("state") == "cancelled":
+                        raise InterruptedError("cancelled by user")
                     # Quota/auth death on the cloud brain: PAUSE (don't silently
                     # degrade to template junk) unless the user forced it.
                     _is_or = type(llm).__name__ == "OpenRouterProvider"
@@ -1013,8 +1016,10 @@ class ProductionPipeline:
                 _cap_mode = _caps.get("mode") or "burned"
                 _render_profile = str(payload.get("render_profile")
                                       or (_brand or {}).get("render_profile") or "cinematic-2k")
-                if not _caps.get("preset"):
-                    _caps = {**_caps, "preset": "cinematic-2k" if _render_profile == "cinematic-2k" else "karaoke"}
+                if _render_profile == "cinematic-2k":
+                    _caps = {**_caps, "preset": "cinematic-2k"}  # readable pill on bright scenes, always
+                elif not _caps.get("preset"):
+                    _caps = {**_caps, "preset": "karaoke"}
                 _cap_style = {k: v for k, v in _caps.items() if k != "mode"}
                 if _caps.get("preset") and "preset" not in _cap_style:
                     _cap_style["preset"] = _caps["preset"]

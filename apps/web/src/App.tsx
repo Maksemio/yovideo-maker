@@ -350,6 +350,7 @@ function Overview({ go, hardware, jobs, videos, features, onEdit, onRetry, now, 
 
       <ModelsInstalling />
       <AutoStatusCard go={go} now={now} />
+      <IntelligencePanel />
       <div className="cards">
         {[
           ['Videos ready', String(done), `${videos.length} in library`],
@@ -486,6 +487,66 @@ function ModelsInstalling() {
       {failed.map((j: any) => (
         <p key={j.id} className="small" style={{ color: 'var(--bad)' }}>⚠ {j.model_id} failed{j.error ? `: ${j.error}` : ''} — <button type="button" className="btn small ghost" onClick={async () => { await post('/api/downloads', { model_ids: [j.model_id] }); toast('Retrying download'); }}>Retry</button></p>
       ))}
+    </div>
+  );
+}
+
+function IntelligencePanel() {
+  const [st, setSt] = useState<any>(null);
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => { const s = await get('/api/autopilot/status').catch(() => null); if (!stop) setSt(s); };
+    tick();
+    const iv = setInterval(tick, 15000);
+    return () => { stop = true; clearInterval(iv); };
+  }, []);
+  const L = st?.learning;
+  if (!L) return null;
+  const perf = L.performance || [];
+  const mistakes = L.mistakes || [];
+  const working = L.working || [];
+  const cc = L.competitor_context || {};
+  return (
+    <div className="panel">
+      <h2>📊 Channel intelligence — auto-study (runs itself)</h2>
+      <p className="muted small">Views, CTR and retention are fetched from YouTube automatically after every publish (0h/1h/6h/24h…). Mistakes below come with the exact fix; the studio applies the lessons to the next video.</p>
+      {perf.length === 0 ? (
+        <p className="muted small">No performance data yet — the first snapshot lands minutes after the next publish. Nothing for you to do.</p>
+      ) : (
+        <div style={{ overflowX: 'auto' }}>
+          <table className="perf-table">
+            <thead><tr><th>Video</th><th>Views</th><th>CTR</th><th>Retention</th><th>Verdict</th></tr></thead>
+            <tbody>
+              {perf.map((r: any, i: number) => (
+                <tr key={i}>
+                  <td>{r.title}</td>
+                  <td>{r.views?.toLocaleString?.() ?? r.views}</td>
+                  <td>{r.ctr_percent != null ? `${r.ctr_percent}%` : '—'}</td>
+                  <td>{r.retention_pct != null ? `${r.retention_pct}%` : '—'}</td>
+                  <td>{r.retention_pct != null && r.retention_pct < 35 ? <span className="badge warn">weak hook</span>
+                    : r.ctr_percent != null && L.median_ctr_percent && r.ctr_percent < 0.6 * L.median_ctr_percent ? <span className="badge warn">weak packaging</span>
+                    : <span className="badge ok">healthy</span>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {mistakes.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <strong style={{ color: 'var(--bad)' }}>⚠ Mistakes to fix</strong>
+          {mistakes.map((m: string, i: number) => <p key={i} className="small">• {m}</p>)}
+        </div>
+      )}
+      {working.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <strong style={{ color: 'var(--ok)' }}>✓ What's working — keep doing this</strong>
+          {working.map((m: string, i: number) => <p key={i} className="small">• {m}</p>)}
+        </div>
+      )}
+      {cc.competitor_median_views_per_day ? (
+        <p className="muted small" style={{ marginTop: 8 }}>Competitor context: tracking {cc.competitors_tracked} channels — their median video earns ≈{cc.competitor_median_views_per_day} views/day. Your next topics are ranked against that bar automatically.</p>
+      ) : null}
     </div>
   );
 }

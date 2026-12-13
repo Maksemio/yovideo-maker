@@ -294,7 +294,9 @@ class Autopilot:
         they are honestly labelled local placeholders."""
         now = time.time()
         created = 0
-        checkpoints = [("24h", 24), ("7d", 7 * 24), ("14d", 14 * 24), ("30d", 30 * 24)]
+        # Immediate checkpoints first (0h/1h/6h): the auto-study dashboard must
+        # show views/CTR within the hour of publishing, not a day later.
+        checkpoints = [("0h", 0), ("1h", 1), ("6h", 6), ("24h", 24), ("7d", 7 * 24), ("14d", 14 * 24), ("30d", 30 * 24)]
         existing = {(s["video_id"], s["checkpoint"]) for s in self.store.list_snapshots()}
         # optional real stats, fetched once
         api_stats: dict = {}
@@ -487,11 +489,51 @@ class Autopilot:
             from .research_engine import analyze_performance
             analysis = analyze_performance(self.store.list_videos(limit=200), self.store.list_snapshots())
             with_views = [v for v in analysis["videos"] if v.get("latest_views") is not None]
+            _dur = {v["id"]: (v.get("duration_sec") or 0) for v in self.store.list_videos(limit=200)}
+            _perf = []
+            _ctrs = sorted(r["latest_ctr_percent"] for r in with_views if r.get("latest_ctr_percent") is not None)
+            _med_ctr = _ctrs[len(_ctrs) // 2] if _ctrs else None
+            _vals = sorted(r["latest_views"] for r in with_views)
+            _med_views = _vals[len(_vals) // 2] if _vals else None
+            _mistakes, _working = [], []
+            for r in with_views:
+                _d = _dur.get(r["video_id"], 0) or 0
+                _ret = round(100 * r["latest_avg_view_duration_sec"] / _d, 1) if (_d and r.get("latest_avg_view_duration_sec")) else None
+                _perf.append({"title": r["title"], "views": r["latest_views"],
+                              "ctr_percent": r.get("latest_ctr_percent"),
+                              "avg_view_duration_sec": r.get("latest_avg_view_duration_sec"),
+                              "retention_pct": _ret, "duration_sec": _d or None})
+                if r.get("latest_ctr_percent") is not None and _med_ctr and r["latest_ctr_percent"] < 0.6 * _med_ctr:
+                    _mistakes.append(f"“{r['title']}” — CTR {r['latest_ctr_percent']}% vs channel median {_med_ctr}%. Fix: new thumbnail + title test (packaging, not the story).")
+                elif r.get("latest_ctr_percent") is not None and r["latest_ctr_percent"] < 2.0:
+                    _mistakes.append(f"“{r['title']}” — CTR {r['latest_ctr_percent']}% is low in absolute terms. Fix: sharper curiosity title + punchier thumbnail text.")
+                if _ret is not None and _ret < 35:
+                    _mistakes.append(f"“{r['title']}” — viewers hold only {_ret}% ({round(r['latest_avg_view_duration_sec'])}s avg). Fix: stronger cold-open hook, mystery stated in first 30s.")
+                if _med_views and r["latest_views"] < 0.5 * _med_views:
+                    _mistakes.append(f"“{r['title']}” — views lag the channel median. Fix: study the topic/title of your top videos before repeating this angle.")
+                if _ret is not None and _ret >= 50:
+                    _working.append(f"“{r['title']}” — {_ret}% retention holds viewers. Keep this structure/hook style.")
+                if r.get("latest_ctr_percent") is not None and _med_ctr and r["latest_ctr_percent"] >= 1.3 * _med_ctr:
+                    _working.append(f"“{r['title']}” — CTR {r['latest_ctr_percent']}% beats median {_med_ctr}%. This packaging works — reuse its pattern.")
+            _comp_ctx = {}
+            try:
+                _vel = research_engine.competitor_velocity(self.store.list_competitor_videos(channel_id))
+                _meds = [v for v in (_vel.get("channel_median_vpd") or {}).values() if v]
+                if _meds:
+                    _comp_ctx = {"competitor_median_views_per_day": round(sorted(_meds)[len(_meds) // 2], 1),
+                                 "competitors_tracked": len(_meds)}
+            except Exception:
+                _comp_ctx = {}
             learning = {
                 "best_video": (max(with_views, key=lambda v: v["latest_views"]) if with_views else None),
                 "weakest_video": (min(with_views, key=lambda v: v["latest_views"]) if with_views else None),
                 "insights": analysis["insights"][:3],
                 "videos_tracked": len(analysis["videos"]),
+                "performance": _perf,
+                "mistakes": _mistakes[:6],
+                "working": _working[:4],
+                "median_ctr_percent": _med_ctr,
+                "competitor_context": _comp_ctx,
             }
         except Exception as e:
             logger.warning("learning analysis failed: %s", e)

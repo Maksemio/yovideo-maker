@@ -164,3 +164,8 @@ th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;le
 }
 @media(max-width:600px){.toastbox{left:12px;right:12px}.toast{max-width:none}main{padding:var(--sp-3)}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+.perf-table{width:100%;border-collapse:collapse;font-size:13px}
+.perf-table th,.perf-table td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}
+.perf-table th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+.badge.ok{background:var(--surface-3);color:var(--ok);border:1px solid var(--ok)}

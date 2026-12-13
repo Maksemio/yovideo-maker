@@ -174,8 +174,8 @@ CAPTION_PRESETS = {
     "cinematic": {"pill": False, "stroke": 2, "uppercase": False, "highlight_last": False, "letterbox": True},
     # 2K cinema subtitles: minimalist pill (50% black), no pop/highlight,
     # MarginV-equivalent bottom = 5.2% of frame height (75px @1440p)
-    "cinematic-2k": {"pill": True, "pill_alpha": 128, "stroke": 0, "uppercase": False,
-                     "highlight_last": False, "bottom_frac": 0.052, "font_size_frac": 0.038, "shadow": 2},
+    "cinematic-2k": {"pill": True, "pill_alpha": 205, "stroke": 1, "uppercase": False,
+                     "highlight_last": False, "bottom_frac": 0.052, "font_size_frac": 0.042, "shadow": 2},
 }
 
 

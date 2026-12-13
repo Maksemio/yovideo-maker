@@ -1,0 +1,128 @@
+"""Killable generation workers: python -m studio.workers llm|image
+
+Heavy generation (LLM text, FLUX images, ESRGAN upscale) runs in these
+subprocesses so cancellation can TERMINATE the actual GPU work in <5s
+(in-process calls can't be interrupted — that was the 61s cancel lag).
+Protocol: one JSON object per line on stdin → one JSON response per line
+on stdout. All artifacts are written to files; only metadata crosses pipe.
+
+  request:  {"id": 1, "method": "write_script", "params": {...}}
+  response: {"id": 1, "ok": true, "result": {...}} | {"id": 1, "ok": false, "error": "..."}
+"""
+from __future__ import annotations
+
+import json
+import sys
+import traceback
+
+
+def _make_llm(params: dict):
+    kind = params.get("provider_kind", "mlx")
+    model_id = params.get("model_id")
+    if kind == "template":
+        from .providers import TemplateLLM
+        return TemplateLLM()
+    if kind == "openrouter":
+        from .providers import OpenRouterProvider
+        return OpenRouterProvider(api_key=params.get("api_key") or None,
+                                  strict_free=bool(params.get("strict_free", True)), store=None)
+    from .providers import MLXLLMProvider
+    return MLXLLMProvider(model_id=model_id)
+
+
+def _llm_loop():
+    prov = None
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        try:
+            if prov is None or params.get("_respawn"):
+                prov = _make_llm(params)
+            if method == "write_script":
+                result = prov.write_script(params.get("topic", ""), params.get("niche", ""),
+                                           float(params.get("target_minutes", 1.0)),
+                                           context=params.get("context", ""),
+                                           language=params.get("language", "English"))
+            elif method == "generate_text":
+                result = prov.generate_text(params.get("prompt", ""), max_tokens=int(params.get("max_tokens", 2048)))
+            elif method == "sleep":
+                import time as _t
+                _t.sleep(float(params.get("seconds", 30)))
+                result = "slept"
+            elif method == "ping":
+                result = "pong"
+            else:
+                raise ValueError(f"unknown method {method}")
+            sys.stdout.write(json.dumps({"id": rid, "ok": True, "result": result}) + "\n")
+        except Exception as e:
+            sys.stdout.write(json.dumps({"id": rid, "ok": False,
+                                         "error": f"{type(e).__name__}: {e}"}) + "\n")
+        sys.stdout.flush()
+
+
+def _image_loop():
+    from .providers import DiffusersImageProvider, RealESRGANUpscaler, LanczosUpscaler
+    from pathlib import Path
+    prov = None
+    prov_model = None
+    up = RealESRGANUpscaler()
+    lanczos = LanczosUpscaler()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        try:
+            if method == "generate":
+                _want = params.get("model_id")
+                if prov is None or (_want and _want != prov_model):
+                    prov = DiffusersImageProvider(_want)
+                    prov_model = _want
+                ref = params.get("ref_image")
+                out = prov.generate(params.get("prompt", ""), Path(params["out_path"]),
+                                    width=int(params.get("width", 1024)), height=int(params.get("height", 576)),
+                                    seed=params.get("seed"),
+                                    ref_image=Path(ref) if ref else None)
+                result = str(out)
+            elif method == "upscale":
+                result = str(up.upscale(Path(params["in_path"]), int(params["target_w"]),
+                                        int(params["target_h"]), Path(params["out_path"])))
+            elif method == "upscale_lanczos":
+                result = str(lanczos.upscale(Path(params["in_path"]), int(params["target_w"]),
+                                             int(params["target_h"]), Path(params["out_path"])))
+            elif method == "sleep":
+                import time as _t
+                _t.sleep(float(params.get("seconds", 30)))
+                result = "slept"
+            elif method == "ping":
+                result = "pong"
+            else:
+                raise ValueError(f"unknown method {method}")
+            sys.stdout.write(json.dumps({"id": rid, "ok": True, "result": result}) + "\n")
+        except Exception as e:
+            traceback.print_exc(file=sys.stderr)
+            sys.stdout.write(json.dumps({"id": rid, "ok": False,
+                                         "error": f"{type(e).__name__}: {e}"}) + "\n")
+        sys.stdout.flush()
+
+
+def main():
+    kind = sys.argv[1] if len(sys.argv) > 1 else "llm"
+    if kind == "image":
+        _image_loop()
+    else:
+        _llm_loop()
+
+
+if __name__ == "__main__":
+    main()

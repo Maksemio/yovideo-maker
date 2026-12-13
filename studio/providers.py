@@ -12,6 +12,9 @@ import os
 import random
 import shutil
 import subprocess
+import sys
+import threading
+import time
 import wave
 from pathlib import Path
 
@@ -771,7 +774,28 @@ def scene_seed(video_id: str, scene_index: int, matched_character: str | None, v
     return (base + scene_index * 7919 + variation * 1000003) & 0x7FFFFFFF
 
 
+_TEXTY_SUBS = [
+    (r"\b\w*\s*screens?\s+(showing|displaying|with)\b[^,.;]*", "glowing abstract light patterns, no markings"),
+    (r"\b(signs?|posters?|billboards?|labels?|logos?|headlines?|banners?)\b", "blank unmarked surfaces"),
+    (r"\b(text|writing|words|letters|numbers|digits)\b", "abstract patterns"),
+    (r"\bbooks?\s+open\b", "open blank pages"),
+    (r"\bnewspaper\b", "folded paper"),
+]
+
+
+def sanitize_brief(text: str) -> str:
+    """Strip text-bearing nouns from image briefs (FLUX renders gibberish
+    pseudo-text on screens/signs no matter the suffix): screens and signs
+    become abstract glowing patterns / blank unmarked surfaces."""
+    import re as _re
+    out = str(text or "")
+    for pat, sub in _TEXTY_SUBS:
+        out = _re.sub(pat, sub, out, flags=_re.IGNORECASE)
+    return out
+
+
 def enhance_image_prompt(brief: str, style_bible: str, llm) -> tuple[str, str]:
+    brief = sanitize_brief(brief)
     base_suffix = (", 2D graphic novel dark comic illustration, bold ink outlines, "
                    "limited palette of deep blues and teals with warm amber accents, halftone shading, "
                    "wide cinematic composition with breathing room, no text, no letters, no signs, no numbers, no writing anywhere, no watermark")
@@ -841,6 +865,7 @@ def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str
     panel-to-panel face/style drift."""
     _canon = canonical_style_text(style_bible)
     suffix = f", {_canon}, no text, no letters, no signs, no numbers, no writing anywhere, no watermark"
+    briefs = [sanitize_brief(b) for b in briefs]
     fallback = {i: b + suffix for i, b in enumerate(briefs)}
     if llm is None or isinstance(llm, TemplateLLM) or not briefs:
         return fallback
@@ -918,12 +943,12 @@ class RealESRGANUpscaler:
         except Exception:
             return LanczosUpscaler().upscale(image_path, target_w, target_h, out_path)
         try:
-            weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus_anime.pth"
+            weights = Path.home() / ".cache" / "studio" / "RealESRGAN_x4plus.pth"
             if not weights.exists():
                 import urllib.request
                 weights.parent.mkdir(parents=True, exist_ok=True)
                 urllib.request.urlretrieve(
-                    "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/RealESRGAN_x4plus_anime.pth", weights)
+                    "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth", weights)
             device = "mps" if torch.backends.mps.is_available() else "cpu"
             model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
             up = RealESRGANer(scale=4, model_path=str(weights), model=model, tile=256,
@@ -937,6 +962,8 @@ class RealESRGANUpscaler:
 
 
 def get_upscaler() -> object:
+    if _workers_enabled() and os.environ.get("STUDIO_UPSCALER", "auto") != "lanczos":
+        return ImageWorkerProvider()
     mode = os.environ.get("STUDIO_UPSCALER", "auto")
     if mode == "realesrgan":
         return RealESRGANUpscaler()
@@ -1032,8 +1059,10 @@ def free_heavy_models(except_kind: str | None = None) -> None:
     except_kind: 'llm' | 'image' | 'tts' | None (free everything)."""
     if except_kind != "llm":
         unload_llm_singletons()
+        kill_worker("llm")
     if except_kind != "image":
         unload_image_singleton()
+        kill_worker("image")
     if except_kind != "tts":
         unload_tts_singletons()
     try:
@@ -1047,6 +1076,12 @@ def get_image_provider(store=None) -> object:
     global _DIFFUSERS_SINGLETON
     mode = os.environ.get("STUDIO_IMAGE_PROVIDER", "auto")
     if mode == "diffusers" or (mode == "auto" and (_bench_ok(store, "flux.2-klein-4b") or _bench_ok(store, "dreamlike-photoreal-2.0"))):
+        if _workers_enabled():
+            if _bench_ok(store, "flux.2-klein-4b"):
+                return _llm_cached("imgw:flux", lambda: ImageWorkerProvider("black-forest-labs/FLUX.2-klein-4B"))
+            if _bench_ok(store, "dreamlike-photoreal-2.0"):
+                return _llm_cached("imgw:dream", lambda: ImageWorkerProvider("dreamlike-art/dreamlike-photoreal-2.0"))
+            return _llm_cached("imgw:env", lambda: ImageWorkerProvider())
         if _DIFFUSERS_SINGLETON is None:
             if _bench_ok(store, "flux.2-klein-4b"):
                 _DIFFUSERS_SINGLETON = DiffusersImageProvider("black-forest-labs/FLUX.2-klein-4B")
@@ -1123,13 +1158,176 @@ def clear_llm_cache() -> None:
     _LLM_SINGLETONS.clear()
 
 
+# ---------------------------------------------------------- worker clients --
+def _workers_enabled() -> bool:
+    return os.environ.get("STUDIO_WORKERS", "1") != "0"
+
+
+_WORKERS: dict = {}
+
+
+class _WorkerClient:
+    """One killable subprocess per heavy role (llm/image). Requests are
+    serialized (one in-flight call per worker — generation is sequential
+    by nature); kill() terminates the process so a blocked call returns
+    immediately and the GPU goes idle in <5s."""
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        self.proc = None
+        self._lock = threading.Lock()
+        self._next_id = 0
+
+    def _spawn(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        import subprocess as _sp
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        root = Path(__file__).resolve().parent.parent
+        self.proc = _sp.Popen([sys.executable, "-m", "studio.workers", self.kind],
+                              stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=None,
+                              text=True, bufsize=1, cwd=str(root), env=env)
+
+    def request(self, method: str, params: dict, timeout: float | None = None):
+        with self._lock:
+            self._spawn()
+            proc = self.proc  # local ref: kill() may null self.proc mid-request
+            self._next_id += 1
+            rid = self._next_id
+            req = json.dumps({"id": rid, "method": method, "params": params}) + "\n"
+            try:
+                proc.stdin.write(req)
+                proc.stdin.flush()
+            except Exception as e:
+                if self.proc is proc:
+                    self.proc = None
+                raise ProviderUnavailable(f"{self.kind} worker write failed (cancelled?): {e}")
+            # poll for the response line; death of the process = cancellation
+            import select as _sel
+            fd = proc.stdout.fileno()
+            buf = ""
+            deadline = (time.time() + timeout) if timeout else None
+            while True:
+                if proc.poll() is not None:
+                    if self.proc is proc:
+                        self.proc = None
+                    raise ProviderUnavailable(f"{self.kind} worker terminated (cancelled)")
+                if deadline and time.time() > deadline:
+                    self.kill()
+                    raise ProviderUnavailable(f"{self.kind} worker timeout on {method} (killed)")
+                r, _, _ = _sel.select([fd], [], [], 0.5)
+                if r:
+                    line = proc.stdout.readline()
+                    if not line:
+                        if self.proc is proc:
+                            self.proc = None
+                        raise ProviderUnavailable(f"{self.kind} worker closed (cancelled)")
+                    buf += line
+                    try:
+                        resp = json.loads(buf)
+                        break
+                    except Exception:
+                        continue
+            if not resp.get("ok"):
+                raise ProviderUnavailable(f"{self.kind} worker error: {resp.get('error')}")
+            return resp.get("result")
+
+    def kill(self):
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+            except Exception:
+                pass
+
+
+def _get_worker(kind: str) -> _WorkerClient:
+    if kind not in _WORKERS:
+        _WORKERS[kind] = _WorkerClient(kind)
+    return _WORKERS[kind]
+
+
+def kill_all_workers() -> None:
+    """Instant-cancel hook: terminate every generation worker NOW."""
+    for w in list(_WORKERS.values()):
+        try:
+            w.kill()
+        except Exception:
+            pass
+
+
+def kill_worker(kind: str) -> None:
+    w = _WORKERS.get(kind)
+    if w:
+        w.kill()
+
+
+class LLMWorkerProvider:
+    """Delegates LLM calls to the killable llm worker subprocess."""
+    def __init__(self, provider_kind: str = "mlx", model_id: str | None = None, strict_free: bool = True, api_key: str | None = None):
+        self.provider_kind = provider_kind
+        self.model_id = model_id or "worker"
+        self.id = f"worker-llm:{provider_kind}"
+        self._strict_free = strict_free
+        self._api_key = api_key
+        self._spawn_key = None
+
+    def _params(self):
+        key = (self.provider_kind, self.model_id)
+        respawn = self._spawn_key != key
+        self._spawn_key = key
+        return {"provider_kind": self.provider_kind, "model_id": self.model_id,
+                "strict_free": self._strict_free, "api_key": self._api_key, "_respawn": respawn}
+
+    def write_script(self, topic, niche, target_minutes, context="", language="English"):
+        return _get_worker("llm").request("write_script", {**self._params(), "topic": topic, "niche": niche,
+                                                           "target_minutes": target_minutes, "context": context,
+                                                           "language": language})
+
+    def generate_text(self, prompt, max_tokens=2048):
+        return _get_worker("llm").request("generate_text", {**self._params(), "prompt": prompt,
+                                                           "max_tokens": max_tokens})
+
+    def unload(self):
+        kill_worker("llm")
+
+
+class ImageWorkerProvider:
+    """Delegates FLUX generation + ESRGAN upscale to the image worker."""
+    def __init__(self, model_id: str | None = None):
+        self.model_id = model_id or os.environ.get("STUDIO_IMAGE_MODEL", "black-forest-labs/FLUX.2-klein-4B")
+        self.id = "dreamlike-photoreal-2.0" if "dreamlike" in self.model_id.lower() else "flux.2-klein-4b"
+
+    def generate(self, prompt, out_path, width=1024, height=576, seed=None, ref_image=None):
+        _get_worker("image").request("generate", {"prompt": prompt, "model_id": self.model_id, "out_path": str(out_path),
+                                                  "width": width, "height": height, "seed": seed,
+                                                  "ref_image": str(ref_image) if ref_image else None})
+        return Path(out_path)
+
+    def upscale(self, in_path, target_w, target_h, out_path):
+        return Path(_get_worker("image").request("upscale", {"in_path": str(in_path), "target_w": target_w,
+                                                             "target_h": target_h, "out_path": str(out_path)}))
+
+    def unload(self):
+        kill_worker("image")
+
+
 def get_llm_provider(strict_free: bool = True, store=None):
     """Singleton-cached: an MLX reload per call (the old per-scene bug) cost
     seconds + a catalogue fetch per scene. One instance per mode/model."""
     mode = os.environ.get("STUDIO_LLM_PROVIDER", "auto")
     if mode == "openrouter":
+        if _workers_enabled():
+            return _llm_cached(f"orw:{strict_free}", lambda: LLMWorkerProvider("openrouter", strict_free=strict_free, api_key=_openrouter(store, strict_free).api_key))
         return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     if mode == "mlx":
+        if _workers_enabled():
+            return _llm_cached("mlx:envw", lambda: LLMWorkerProvider("mlx", os.environ.get("STUDIO_LLM_MODEL_ID")))
         return _llm_cached("mlx:env", lambda: MLXLLMProvider())
     if mode == "template":
         return _llm_cached("template", TemplateLLM)
@@ -1141,6 +1339,8 @@ def get_llm_provider(strict_free: bool = True, store=None):
             pass
     have_key = _or_connected(store) and _installed("httpx")
     if boost == "cloud" and have_key:
+        if _workers_enabled():
+            return _llm_cached(f"orw:{strict_free}", lambda: LLMWorkerProvider("openrouter", strict_free=strict_free, api_key=_openrouter(store, strict_free).api_key))
         return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     # Tier-aware local default: best benchmarked model that FITS this Mac's
     # RAM (order: 30B-A3B -> 14B -> 8B -> 4B). Benchmark-gated: a model is
@@ -1155,8 +1355,12 @@ def get_llm_provider(strict_free: bool = True, store=None):
         if _ram and _spec.get("min_ram_gb", 0) > _ram:
             continue
         if _bench_ok(store, _mid):
+            if _workers_enabled():
+                return _llm_cached(f"mlxw:{_mid}", lambda mid=_mid: LLMWorkerProvider("mlx", _MBI[mid]["hf_repo"]))
             return _llm_cached(f"mlx:{_mid}", lambda mid=_mid: MLXLLMProvider(_MBI[mid]["hf_repo"]))
     if boost != "local" and have_key:
+        if _workers_enabled():
+            return _llm_cached(f"orw:{strict_free}", lambda: LLMWorkerProvider("openrouter", strict_free=strict_free, api_key=_openrouter(store, strict_free).api_key))
         return _llm_cached(f"or:{strict_free}", lambda: _openrouter(store, strict_free))
     if _installed("mlx_lm"):
         return _llm_cached("mlx:env", lambda: MLXLLMProvider())

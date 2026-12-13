@@ -727,6 +727,11 @@ def emergency_stop(request: Request):
         if j["state"] in ("running", "queued"):
             store.update_job(j["id"], state="cancelled", error="emergency stop")
             cancelled += 1
+    try:
+        from .providers import kill_all_workers
+        kill_all_workers()
+    except Exception:
+        logger.exception("worker kill on emergency stop failed")
     store.log_event("emergency_stop", f"Emergency stop — cancelled {cancelled} running/queued job(s)", actor="user")
     return {"autopilot": "stopped", "cancelled_running": cancelled}
 
@@ -741,6 +746,11 @@ def cancel_job(job_id: str, request: Request):
     if not j:
         raise HTTPException(404, "job not found")
     store.update_job(job_id, state="cancelled", error="cancelled by user")
+    try:
+        from .providers import kill_all_workers
+        kill_all_workers()  # instant: terminate generation workers (<5s GPU idle)
+    except Exception:
+        logger.exception("worker kill on cancel failed")
     cleared = 0
     for other in store.list_jobs(limit=200):
         if other["id"] != job_id and other.get("channel_id") == j.get("channel_id") and other["state"] == "queued":
