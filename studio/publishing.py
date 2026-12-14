@@ -360,10 +360,17 @@ class YouTubeProvider:
                                              "likes,comments,shares,subscribersGained,subscribersLost"},
                           headers={"Authorization": f"Bearer {self._access_token()}"})
                 if r.status_code == 403:
+                    _body = r.text or ""
+                    import re as _re4
+                    _url = _re4.search(r"https://console\.developers\.google\.com/\S+", _body)
+                    if "has not been used in project" in _body or "disabled" in _body.lower():
+                        raise AnalyticsBlocked(
+                            "YouTube Analytics API is NOT enabled in your Google project. "
+                            f"Enable it (30 seconds): {_url.group(0) if _url else 'console.cloud.google.com/apis/library/youtubeanalytics.googleapis.com'} "
+                            "— then it works automatically, no reconnect needed for the API itself.")
                     raise AnalyticsBlocked(
-                        "YouTube Analytics API returned 403 (API not enabled in your Google project "
-                        "and/or token lacks yt-analytics.readonly scope). Fix: enable 'YouTube Analytics API' "
-                        "in Google Cloud Console, then Settings → YouTube → Disconnect + Reconnect.")
+                        "YouTube Analytics permission denied (token lacks yt-analytics.readonly scope). "
+                        "Fix: Settings → YouTube → Disconnect + Reconnect to grant the scope.")
                 r.raise_for_status()
                 rows = r.json().get("rows") or []
         except AnalyticsBlocked:
@@ -396,7 +403,7 @@ class YouTubeProvider:
                                   "metrics": "views,estimatedMinutesWatched,subscribersGained"},
                           headers={"Authorization": f"Bearer {self._access_token()}"})
                 if r.status_code == 403:
-                    raise AnalyticsBlocked("YouTube Analytics API 403 (enable API + reconnect)")
+                    raise AnalyticsBlocked("YouTube Analytics API is not enabled in your Google project (see Dashboard → Channel intelligence for the enable link).")
                 r.raise_for_status()
                 rows = r.json().get("rows") or []
         except AnalyticsBlocked:

@@ -503,8 +503,9 @@ function IntelligencePanel() {
       <h2>📊 Channel intelligence — auto-study (runs itself)</h2>
       <p className="muted small">Views, CTR and retention are fetched from YouTube automatically after every publish (0h/1h/6h/24h…). Mistakes below come with the exact fix; the studio applies the lessons to the next video.</p>
       {st?.analytics_error && (
-        <p className="small" style={{ color: 'var(--bad)' }}>⚠ YouTube Analytics blocked (CTR/retention blank; views still flow).{' '}
-          <button type="button" className="btn small" onClick={() => { location.hash = '#/settings'; }}>Fix: enable Analytics API + reconnect →</button></p>
+        <p className="small" style={{ color: 'var(--bad)' }}>⚠ {String(st.analytics_error).split(/(https:\/\/\S+)/g).map((part: string, i: number) =>
+          part.startsWith('http') ? <a key={i} href={part} target="_blank" rel="noopener">Enable YouTube Analytics API ↗</a> : part)}{' '}
+          <button type="button" className="btn small" onClick={() => { location.hash = '#/settings'; }}>Reconnect YouTube →</button></p>
       )}
       {L?.traffic_sources && Object.keys(L.traffic_sources).length > 0 && (
         <p className="muted small">Traffic: {Object.entries(L.traffic_sources).map(([k, v]: any) => `${k} ${v.watch_pct}%`).join(' · ')}</p>
