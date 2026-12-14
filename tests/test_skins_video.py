@@ -27,11 +27,16 @@ def test_atmosphere_selection():
 
 
 def test_dark_comic_is_default_style():
+    # De-triggered painterly default (no "graphic novel/comic/illustration"
+    # anywhere in the prompt chain — those words primed glyph artifacts).
     out = enhance_image_prompts(["a lone figure in a corridor"], "", TemplateLLM())
-    assert "graphic novel" in out[0] and "ink" in out[0]
+    low = out[0].lower()
+    assert "painterly" in low and "ink" in low
+    for trigger in ("graphic novel", "comic illustration", "no text", "watermark"):
+        assert trigger not in low, (trigger, low)
     app_tsx = (ROOT / "apps/web/src/App.tsx").read_text()
     assert "Psychological mystery & dark sci-fi stories" in app_tsx  # wizard factory default niche
-    assert "graphic novel dark comic" in app_tsx  # wizard factory default style bible
+    assert "painterly dark story scene" in app_tsx  # wizard factory default style bible
 
 
 def test_five_design_skins_and_midnight_default():

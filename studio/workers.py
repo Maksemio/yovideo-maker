@@ -58,6 +58,10 @@ def _llm_loop():
                                            language=params.get("language", "English"))
             elif method == "generate_text":
                 result = prov.generate_text(params.get("prompt", ""), max_tokens=int(params.get("max_tokens", 2048)))
+            elif method == "transcribe_full":
+                from .providers import MLXWhisperSTT as _W
+                from pathlib import Path as _P
+                result = _W().transcribe_full(_P(params["audio_path"]), **(params.get("kwargs") or {}))
             elif method == "sleep":
                 import time as _t
                 _t.sleep(float(params.get("seconds", 30)))
@@ -158,13 +162,50 @@ def _upscale_loop():
         pass  # _emit flushes
 
 
+def _tts_loop():
+    from .providers import KokoroTTSProvider
+    from pathlib import Path
+    cache: dict = {}
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        try:
+            if method == "synthesize":
+                key = (params.get("voice"), params.get("speed"), params.get("lang_code"))
+                prov = cache.get(key)
+                if prov is None:
+                    prov = KokoroTTSProvider(voice=params.get("voice") or "af_heart",
+                                             lang_code=params.get("lang_code"),
+                                             speed=float(params.get("speed") or 1.0))
+                    cache[key] = prov
+                result = prov.synthesize(params.get("text", ""), Path(params["out_path"]))
+            elif method == "ping":
+                result = "pong"
+            else:
+                raise ValueError(f"unknown method {method}")
+            _emit({"id": rid, "ok": True, "result": result})
+        except Exception as e:
+            traceback.print_exc(file=sys.stderr)
+            _emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
 def main():
+    import os as _os
+    _os.environ["STUDIO_WORKERS"] = "0"  # workers never spawn sub-workers
     sys.stdout = sys.stderr  # library prints (tqdm, tiles) must not corrupt protocol
     kind = sys.argv[1] if len(sys.argv) > 1 else "llm"
     if kind == "image":
         _image_loop()
     elif kind == "upscale":
         _upscale_loop()
+    elif kind == "tts":
+        _tts_loop()
     else:
         _llm_loop()
 

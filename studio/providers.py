@@ -104,7 +104,7 @@ class TemplateLLM:
 # --------------------------------------------------------------------------
 def script_prompt(topic: str, niche: str, target_minutes: float, context: str = "",
                   language: str = "English") -> str:
-    n = max(4, min(120, round(150 * target_minutes / 42)))
+    n = max(4, min(120, round(175 * target_minutes / 42)))
     ctx = f"\nResearch context (use the angle and evidence; do not mention 'research'):\n{context}\n" if context else ""
     _fiction = any(k in (topic + " " + niche).lower() for k in
                    ("fiction", "story", "stories", "horror", "novel", "tale", "sci-fi", "science fiction", "mystery"))
@@ -690,6 +690,25 @@ class ScriptAlignedSTT:
                 for i, w in enumerate(words)]
 
 
+class KokoroWorkerProvider:
+    """Kokoro TTS in its own killable subprocess (in-process Kokoro could
+    hang a stage forever holding both scheduler locks)."""
+    id = "kokoro-82m"
+
+    def __init__(self, voice: str = "af_heart", lang_code: str | None = None, speed: float = 1.0):
+        self.voice = voice
+        self.lang_code = lang_code or (voice[0] if voice and voice[0].lower() in "abefhijpz" else "a")
+        self.speed = speed
+
+    def synthesize(self, text: str, out_path: Path) -> dict:
+        return _get_worker("tts").request("synthesize", {"text": text, "out_path": str(out_path),
+                                                        "voice": self.voice, "speed": self.speed,
+                                                        "lang_code": self.lang_code}, timeout=300)
+
+    def unload(self):
+        kill_worker("tts")
+
+
 class MLXWhisperSTT:
     id = "mlx-whisper"
     # mlx-whisper's default repo is whisper-TINY (fast but sloppy — false QC
@@ -700,6 +719,11 @@ class MLXWhisperSTT:
         return self.transcribe_full(audio_path).get("text", "")
 
     def transcribe_full(self, audio_path: Path, **kwargs) -> dict:
+        if _workers_enabled():
+            # Whisper runs in the llm worker: killable on cancel/watchdog,
+            # and its ~2GB never co-resides with anything else heavy.
+            return _get_worker("llm").request("transcribe_full",
+                                              {"audio_path": str(audio_path), "kwargs": kwargs}, timeout=1200)
         try:
             import mlx_whisper  # noqa
         except ImportError as e:
@@ -758,7 +782,8 @@ def extract_character_bible(scenes: list[dict], llm) -> list[dict]:
     Never raises; [] on any failure."""
     if llm is None or isinstance(llm, TemplateLLM) or not scenes:
         return []
-    joined = "\n".join(f"{i}: {s.get('narration', '')[:240]}" for i, s in enumerate(scenes[:60]))
+    joined = "\n".join(f"{i}: {s.get('narration', '')[:200]} | {s.get('visual_brief', '')[:120]}"
+                       for i, s in enumerate(scenes[:60]))
     prompt = ("Extract the recurring characters from this narration. Return ONLY a JSON list: "
               '[{"name": "short name", "descriptor": "exact appearance in <=25 words: age, hair, outfit, distinguishing features"}]. '
               "Only characters appearing in 3+ scenes. If none, return [].\n" + joined)
@@ -774,13 +799,19 @@ def extract_character_bible(scenes: list[dict], llm) -> list[dict]:
         s0, e0 = out.find("["), out.rfind("]")
         data = _json.loads(out[s0:e0 + 1])
         bible = []
+        _visual = ("hair", "wears", "wearing", "eyes", "skin", "tall", "short", "old", "young",
+                   "beard", "uniform", "suit", "jacket", "dress", "armor", "helmet", "glasses",
+                   "scar", "build", "face", "silver", "dark", "red", "blond", "bald")
         for item in data[:8]:
             name = " ".join(str(item.get("name", "")).split())[:40]
             desc = " ".join(str(item.get("descriptor", "")).split())[:220]
-            if name and len(desc) >= 15:
+            if name and len(desc) >= 15 and any(v in desc.lower() for v in _visual):
                 bible.append({"name": name, "descriptor": desc})
         return bible
-    except Exception:
+    except Exception as e:
+        import logging as _lg
+        _lg.getLogger("yovideo.providers").warning(
+            "character bible extraction failed (continuing without): %s", e)
         return []
 
 
@@ -901,13 +932,32 @@ def _enforce_prompt_identity(prompts: dict, canon_style: str, characters: list) 
     return out
 
 
-def matched_character(prompt: str, narration: str, characters: list) -> str | None:
+_NAME_STOP = {"the", "a", "an", "of", "and", "in", "on", "to"}
+
+
+def matched_characters(prompt: str, narration: str, characters: list) -> list[dict]:
+    """All bible characters actually mentioned in this panel (full-name match;
+    first-name match only when the first token is a real name, not a stopword
+    like 'The' in 'The Machine' — the old first-token bug matched 'the'
+    everywhere and poisoned seeds/refs)."""
     text = f"{prompt} {narration}".lower()
+    out = []
     for c in characters or []:
         name = str(c.get("name", "")).strip().lower()
-        if name and name.split()[0] in text:
-            return str(c.get("name"))
-    return None
+        if not name:
+            continue
+        if name in text:
+            out.append(c)
+            continue
+        first = name.split()[0]
+        if len(first) > 2 and first not in _NAME_STOP and first in text:
+            out.append(c)
+    return out
+
+
+def matched_character(prompt: str, narration: str, characters: list) -> str | None:
+    m = matched_characters(prompt, narration, characters)
+    return str(m[0].get("name")) if m else None
 
 
 def enhance_image_prompts(briefs: list[str], style_bible: str, llm, context: str = "", characters=None) -> dict[int, str]:
@@ -1193,6 +1243,7 @@ def free_heavy_models(except_kind: str | None = None) -> None:
         kill_worker("upscale")
     if except_kind != "tts":
         unload_tts_singletons()
+        kill_worker("tts")
     try:
         import mlx.core as _mx
         _mx.clear_cache()
@@ -1235,19 +1286,23 @@ def get_tts_provider(store=None, brand: dict | None = None) -> object:
         v = voice.split(":", 1)[1]
         key = f"kokoro:{v}:{brand.get('voice_speed', 1.0)}"
         if key not in _LLM_SINGLETONS:
-            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=v, speed=float(brand.get("voice_speed") or 1.0))
+            _cls = KokoroWorkerProvider if _workers_enabled() else KokoroTTSProvider
+            _LLM_SINGLETONS[key] = _cls(voice=v, speed=float(brand.get("voice_speed") or 1.0))
         return _LLM_SINGLETONS[key]
     if voice.startswith("say:"):
         return MacSayTTSProvider(voice=voice.split(":", 1)[1], rate_wpm=rate)
     if voice and "_" in voice and " " not in voice:
         key = f"kokoro:{voice}:{brand.get('voice_speed', 1.0)}"
         if key not in _LLM_SINGLETONS:
-            _LLM_SINGLETONS[key] = KokoroTTSProvider(voice=voice, speed=float(brand.get("voice_speed") or 1.0))
+            _cls = KokoroWorkerProvider if _workers_enabled() else KokoroTTSProvider
+            _LLM_SINGLETONS[key] = _cls(voice=voice, speed=float(brand.get("voice_speed") or 1.0))
         return _LLM_SINGLETONS[key]
     if voice and " " not in voice and voice[:1].isupper():
         return MacSayTTSProvider(voice=voice, rate_wpm=rate)
     mode = os.environ.get("STUDIO_TTS_PROVIDER", "auto")
     if mode == "kokoro" or (mode == "auto" and _bench_ok(store, "kokoro-82m")):
+        if _workers_enabled():
+            return _llm_cached("kokorow:auto", lambda: KokoroWorkerProvider())
         if _KOKORO_SINGLETON is None:
             _KOKORO_SINGLETON = KokoroTTSProvider()
         return _KOKORO_SINGLETON

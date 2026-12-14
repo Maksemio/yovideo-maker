@@ -232,7 +232,7 @@ def _ffmpeg_filter_stats(path: Path) -> dict:
     try:
         r = subprocess.run(
             [ffmpeg, "-v", "info", "-i", str(path),
-             "-vf", "blackdetect=d=0.5:pix_th=0.10", "-af",
+             "-vf", "blackdetect=d=0.5:pix_th=0.10,freezedetect=n=0.003:d=3", "-af",
              "volumedetect,loudnorm=print_format=json", "-f", "null", "-"],
             capture_output=True, text=True, timeout=1200)
         err = r.stderr or ""
@@ -244,6 +244,8 @@ def _ffmpeg_filter_stats(path: Path) -> dict:
         out["max_volume_db"] = m.group(1) if m else None
         m2 = _re.search(r'"input_i"\s*:\s*"(-?[\d.]+)"', err)
         out["loudness_i"] = float(m2.group(1)) if m2 else None
+        _frz = _re.findall(r"freeze_duration:\s*([\d.]+)", err)
+        out["freeze_max_sec"] = max((float(x) for x in _frz), default=0.0)
         out["decode_ok"] = r.returncode == 0
     except Exception as e:
         out["error"] = str(e)
@@ -279,15 +281,24 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
     checks.append({"name": "duration_positive", "pass": dur > 0, "detail": f"{dur}s"})
     if target_minutes:
         exp = target_minutes * 60
-        checks.append({"name": "duration_vs_target", "pass": exp * 0.95 <= dur <= exp * 1.6,
+        checks.append({"name": "duration_vs_target", "pass": exp * 0.95 <= dur <= exp * 1.25,
                        "detail": f"actual {round(dur)}s vs target ~{round(exp)}s"})
+    # A/V sync truth: probe duration must match the sum of scene (narration)
+    # durations — catches xfade-fallback drift and trim errors.
+    if scenes:
+        _sum_dur = sum(float(sc.get("duration") or 0) for sc in scenes)
+        checks.append({"name": "duration_sync", "pass": abs(dur - _sum_dur) <= 2.0,
+                       "detail": f"probe {round(dur,1)}s vs narration sum {round(_sum_dur,1)}s"})
+        _frz = stats.get("freeze_max_sec") or 0.0
+        checks.append({"name": "not_frozen", "pass": _frz < 4.0,
+                       "detail": f"longest freeze {_frz}s"})
     checks.append({"name": "resolution_ok", "pass": (info.get("width") or 0) >= int(target_width * 0.9),
                    "detail": f"{info.get('width')}x{info.get('height')} (target {target_width}w)"})
     checks.append({"name": "scenes_present", "pass": expected_scenes > 0, "detail": f"{expected_scenes} scenes"})
     # not mostly black
     black = stats.get("black_total_sec")
     checks.append({"name": "not_mostly_black",
-                   "pass": (black is None and dur == 0) or (black is not None and dur > 0 and black / dur < 0.3),
+                   "pass": black is not None and dur > 0 and black / dur < 0.3,
                    "detail": f"black {black}s / {round(dur,1)}s"})
     # not silent (digital silence / mock-silent)
     mv = stats.get("max_volume_db")
@@ -296,7 +307,7 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
                    "detail": f"max_volume {mv} dB"})
     # loudness near -14 LUFS (lenient window; loudnorm usually lands ±1)
     li = stats.get("loudness_i")
-    checks.append({"name": "loudness_ok", "pass": li is None or (-17 <= li <= -11),
+    checks.append({"name": "loudness_ok", "pass": li is not None and (-17 <= li <= -11),
                    "detail": f"integrated {li} LUFS (target -14)"})
     # captions cover every narration word (no truncation bug)
     if scenes:
@@ -313,7 +324,7 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
     if images:
         hashes = [h for h in (_avg_hash(Path(p)) for p in images) if h]
         dupes = len(hashes) - len(set(hashes))
-        checks.append({"name": "images_not_duplicated", "pass": dupes <= max(1, len(hashes) // 5),
+        checks.append({"name": "images_not_duplicated", "pass": dupes <= max(1, int(len(hashes) * 0.05)),
                        "detail": f"{dupes} duplicate stills"})
     # mock narration never publishable
     checks.append({"name": "real_narration", "pass": "mock" not in (tts_used or "").lower(),
@@ -435,6 +446,9 @@ class ProductionPipeline:
         self.store = store
         self.data_dir = Path(data_dir)
 
+    _STAGE_DEADLINES = {"script": 1500, "images": 14400, "tts": 2400, "stt_verify": 2400,
+                       "render": 5400, "qc": 2400, "storyboard": 600, "research": 1200, "thumbnail": 1200}
+
     def _ckpt(self, job: dict, **kw):
         import time as _t
         cp = dict(job.get("checkpoint") or {})
@@ -448,6 +462,19 @@ class ProductionPipeline:
         except Exception:
             pass
         new_stage = kw.get("stage")
+        # Watchdog: a stage exceeding its deadline is wedged — kill workers
+        # (frees GPU/RAM) and fail loudly instead of hanging the scheduler.
+        _cur_stage = new_stage or cp.get("stage")
+        _started = float(cp.get("stage_started_at") or 0)
+        _limit = self._STAGE_DEADLINES.get(str(_cur_stage or ""), 0)
+        if _limit and _started and new_stage == cp.get("stage"):
+            import time as _tw
+            if _tw.time() - _started > _limit:
+                try:
+                    prov.kill_all_workers()
+                except Exception:
+                    pass
+                raise RuntimeError(f"watchdog: stage {_cur_stage} exceeded {_limit}s — workers terminated")
         if new_stage and new_stage != cp.get("stage"):
             now = _t.time()
             hist = list(cp.get("stage_history") or [])
@@ -591,6 +618,16 @@ class ProductionPipeline:
                             _ctx_parts.append(f"Title words that historically earn clicks here: {', '.join(_prof['strong_ctr_words'][:6])}.")
                     except Exception:
                         pass
+                try:
+                    import json as _js3
+                    _prof_store = _js3.loads(self.store.feature(f"CHANNEL_PROFILE:{job['channel_id']}", "") or "{}")
+                    if _prof_store.get("median_retention_pct") is not None and _prof_store["median_retention_pct"] < 35:
+                        _ctx_parts.append(f"Viewers drop early on this channel (median retention {_prof_store['median_retention_pct']}%). "
+                                          "Open with the central mystery in the first 30 seconds — no slow setup, no greeting.")
+                    if _prof_store.get("strong_ctr_words"):
+                        _ctx_parts.append(f"Title words that historically earn clicks here: {', '.join(_prof_store['strong_ctr_words'][:6])}.")
+                except Exception:
+                    pass
                 _research_ctx = "\n".join(_ctx_parts)
                 _lang_codes = {"en": "English", "es": "Spanish", "de": "German", "fr": "French",
                                "it": "Italian", "pt": "Portuguese", "hi": "Hindi", "ja": "Japanese",
@@ -639,11 +676,26 @@ class ProductionPipeline:
                     _brand_voice = str((_bv or {}).get("voice") or "")
                 except Exception:
                     _brand_voice = ""
-                _wpm = 185.0 if (_tts_env == "kokoro" or str(payload.get("voice") or "").startswith("kokoro")
+                _wpm = 175.0 if (_tts_env == "kokoro" or str(payload.get("voice") or "").startswith("kokoro")
                                  or _brand_voice.startswith("kokoro") or (not _tts_env and not _brand_voice)) else 150.0
                 if _tts_env == "say":
                     _wpm = 165.0
-                _expected = max(30, int(target_minutes * _wpm * 1.10))
+                # Measured pace from recent TTS assets (words/duration of past
+                # jobs) beats any constant — clamp sane, fall back to hint.
+                try:
+                    _mw = 0.0; _md = 0.0
+                    for _pj in self.store.list_jobs(limit=30):
+                        _pcp = _pj.get("checkpoint") or {}
+                        _psc = (_pcp.get("script") or {}).get("scenes") or []
+                        _ptts = _pcp.get("tts_assets") or []
+                        if _psc and _ptts:
+                            _mw += sum(len(x.get("narration", "").split()) for x in _psc)
+                            _md += sum(float(x.get("duration_sec") or 0) for x in _ptts)
+                    if _md > 120:
+                        _wpm = max(120.0, min(220.0, _mw / _md * 60.0))
+                except Exception:
+                    pass
+                _expected = max(30, int(target_minutes * _wpm * 1.08))
                 _w = _words(script)
                 _ratio = round(_w / _expected, 2) if _expected else 0
                 if (_ratio < 0.6 or _ratio > 1.5) and not isinstance(llm, prov.TemplateLLM):
@@ -665,9 +717,12 @@ class ProductionPipeline:
                     _remaining_min = max(1.0, (_expected - _w) / _wpm)
                     _last = (script["scenes"][-1].get("narration", "") if script.get("scenes") else "")
                     _secs = ", ".join(dict.fromkeys(str(x.get("section", "")) for x in script["scenes"] if x.get("section")))
-                    _ctx2 = (_research_ctx + f"\nContinue this exact same video script. "
-                                             f"Sections so far: {_secs}. "
-                                             f"Previous part ended with: \"{_last[:220]}\" "
+                    _tail_scenes = "\n".join(
+                        f"- [{x.get('section', '')}] {x.get('narration', '')[:200]}" for x in script["scenes"][-3:])
+                    _ctx2 = (_research_ctx + f"\nContinue this exact same video script from scene {len(script['scenes'])} — "
+                                             f"do NOT restart the story, no new cold-open hook.\n"
+                                             f"Sections so far: {_secs}.\n"
+                                             f"Immediately preceding scenes (continue directly from these):\n{_tail_scenes}\n"
                                              f"Write the NEXT part only (new scenes continuing seamlessly, "
                                              f"new section titles — do not repeat earlier scenes, titles, or phrasing). "
                                              f"Aim for about {_remaining_min:.0f} more minutes.")
@@ -707,6 +762,14 @@ class ProductionPipeline:
                     script["duration_check_rounds"] = _cont_rounds
                 script["duration_check"] = {"words": _w, "expected_words": _expected,
                                             "ratio": _ratio, "ok": 0.6 <= _ratio <= 1.5}
+                _seen_sec: dict = {}
+                for _sc2 in script["scenes"]:
+                    _t2 = str(_sc2.get("section", "")).strip()
+                    if _t2:
+                        _n2 = _seen_sec.get(_t2.lower(), 0)
+                        _seen_sec[_t2.lower()] = _n2 + 1
+                        if _n2:
+                            _sc2["section"] = f"{_t2} ({_n2 + 1})"
                 # 2b fact-check: one repair pass on flagged scenes, then re-flag
                 _fictional = any(k in (niche + " " + topic).lower() for k in
                                  ("mystery", "sci-fi", "science fiction", "story", "stories", "fiction", "tale", "horror"))
@@ -782,7 +845,10 @@ class ProductionPipeline:
                     degraded.append("image prompt enhancement failed (raw prompts used)")
                     enhanced = {}
                     _char_bible = _char_bible or []
-                cp = self._ckpt(job, stage="images", enhanced_prompts_v2=enhanced, character_bible=_char_bible)
+                _ck_kw = {"enhanced_prompts_v2": enhanced}
+                if _char_bible:
+                    _ck_kw["character_bible"] = _char_bible  # never cache an empty bible: retry on resume
+                cp = self._ckpt(job, stage="images", **_ck_kw)
                 job = self.store.get_job(job_id)
             _char_bible = _char_bible or []
             # generation ladder (fast + light): generate LOW (576p), AI-upscale
@@ -1156,7 +1222,15 @@ class ProductionPipeline:
             _mock_present = any("mock" in p.lower() for p in _audio_providers)
             _prev_deg = cp.get("degraded_reasons") or []
             degraded = list(_prev_deg) + [d for d in degraded if d not in _prev_deg]
-            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and _dur_ok and not _mock_present
+            _stt_scenes = (cp.get("stt_verify") or {}).get("scenes") or []
+            _stt_mode = str((cp.get("stt_verify") or {}).get("mode", ""))
+            _stt_ok = True
+            if _stt_scenes and _stt_mode.startswith("mlx-whisper"):
+                _ovs = sorted(float(x.get("overlap") or 0) for x in _stt_scenes)
+                _stt_ok = _ovs[len(_ovs) // 2] >= 0.85
+                if not _stt_ok:
+                    degraded.append(f"STT verification median overlap {_ovs[len(_ovs)//2]:.2f} < 0.85 (narration may mismatch script)")
+            metadata_publish_ready = bool(qc["verdict"] == "pass" and _fact_ok and _dur_ok and not _mock_present and _stt_ok
                                           and not (payload.get("autopilot") and degraded))
             cp = self._ckpt(job, stage="qc", qc=qc, degraded_reasons=degraded)
             job = self.store.get_job(job_id)
@@ -1177,6 +1251,20 @@ class ProductionPipeline:
             # so CTR data can eventually teach which still style wins.
             _pub_count = len([v for v in self.store.list_videos(limit=200) if v.get("published_at")])
             _thumb_variant = (_pub_count % len(thumbs)) if thumbs else 0
+            try:
+                _prof_tv = _prof_now.get("best_thumbnail_variant") if isinstance(_prof_now, dict) else None
+                if _prof_tv is not None and thumbs and int(_prof_tv) < len(thumbs):
+                    _thumb_variant = int(_prof_tv)  # CTR-proven winner
+                else:
+                    for _exp in self.store.list_experiments(job["channel_id"]):
+                        _var = str(_exp.get("variant") or "")
+                        if _var.startswith("thumbnail_variant:") and not _exp.get("decision"):
+                            _n = int(_var.split(":", 1)[1])
+                            if thumbs and _n < len(thumbs):
+                                _thumb_variant = _n
+                            break
+            except Exception:
+                pass
             thumb = thumbs[_thumb_variant] if thumbs else render_mod.make_thumbnail(title, vdir / "thumbnail.png", 1280, 720)
             final_thumb = vdir / "thumbnail.png"
             if thumbs:
@@ -1194,13 +1282,18 @@ class ProductionPipeline:
                       f"{title}, Explained Properly"])
             _cand = list(dict.fromkeys(c for c in _cand if c))
             _prof_now = {}
-            _patterns_now = None
             try:
                 import json as _js2
                 _prof_now = _js2.loads(self.store.feature(f"CHANNEL_PROFILE:{job['channel_id']}", "") or "{}")
-                _patterns_now = (_rc or {}).get("evidence", {}).get("title_patterns") if isinstance(_rc, dict) else None
             except Exception:
-                _prof_now, _patterns_now = {}, None
+                _prof_now = {}
+            _patterns_now = None
+            try:
+                _payload_rc = payload.get("research_context") or {}
+                if isinstance(_payload_rc, dict):
+                    _patterns_now = (_payload_rc.get("evidence") or {}).get("title_patterns")
+            except Exception:
+                _patterns_now = None
             _cand.sort(key=lambda c: score_title_candidate(c, _prof_now, _patterns_now), reverse=True)
             metadata = {
                 "title_options": _cand,

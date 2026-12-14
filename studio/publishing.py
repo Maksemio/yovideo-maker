@@ -619,7 +619,31 @@ def ext_ok(ext) -> bool:
     return bool(ext and len(str(ext)) >= 6)
 
 
+import threading as _th_pub
+_PUBLISH_LOCK = _th_pub.Lock()
+
+
 def publish_video(store, video: dict) -> dict:
+    """Serialized: pipeline + autopilot + outbox + manual calls can never
+    double-upload the same video (check-then-upload race closed)."""
+    with _PUBLISH_LOCK:
+        return _publish_video_locked(store, video)
+
+
+def _gate_record(store, video, status, visibility, detail, event=None, msg=None):
+    """Gate records are deduped: if the latest record for this video is the
+    same gate status within 1h, return it instead of spamming records/events."""
+    import time as _t
+    recs = store.list_publish_records(video["id"])
+    if recs and recs[0]["status"] == status and (_t.time() - float(recs[0].get("created_at") or 0)) < 3600:
+        return {"status": status, "record_id": recs[0]["id"]}
+    pid = store.add_publish_record(video["id"], "gate", status, "", "", visibility, detail)
+    if event:
+        store.log_event(event, msg or status, video_id=video["id"], actor="autopilot")
+    return {"status": status, "record_id": pid}
+
+
+def _publish_video_locked(store, video: dict) -> dict:
     """Respects toggles. AUTO_UPLOAD off -> returns skipped record.
     QC failure -> NEVER publishes (recorded as blocked).
     Idempotent: a video already uploaded/simulated returns the existing record."""
@@ -635,18 +659,24 @@ def publish_video(store, video: dict) -> dict:
     _qc = meta.get("qc") or {}
     _fc = meta.get("factcheck") or {}
     if _qc.get("verdict") != "pass" or _fc.get("flags") or meta.get("publish_ready") is False:
-        pid = store.add_publish_record(video["id"], "gate", "blocked_qc", "", "", visibility,
-                                       {"qc_verdict": _qc.get("verdict"), "fact_flags": len(_fc.get("flags") or [])})
-        return {"status": "blocked_qc", "record_id": pid}
+        return _gate_record(store, video, "blocked_qc", visibility,
+                            {"qc_verdict": _qc.get("verdict"), "fact_flags": len(_fc.get("flags") or [])})
     if not auto:
-        pid = store.add_publish_record(video["id"], "gate", "skipped_auto_upload_off", "", "", visibility, {})
-        return {"status": "skipped_auto_upload_off", "record_id": pid}
+        return _gate_record(store, video, "skipped_auto_upload_off", visibility, {})
     yt = YouTubeProvider(store)
+    _has_token = bool(yt.client_id and load_token(store, "youtube-refresh-token"))
+    if _has_token and not yt.connected():
+        # Auth is DEAD (revoked/expired) — never silently downgrade to the
+        # simulator and mark the video "published" (that excluded it forever).
+        return _gate_record(store, video, "blocked_auth", visibility,
+                            {"note": "YouTube token rejected — reconnect in Settings → YouTube. Video is NOT published."},
+                            event="publish_blocked_auth",
+                            msg="Publish blocked: YouTube authorization dead — reconnect required (video NOT published, NOT simulated)")
     if yt.connected() and not YouTubeProvider.quota_ok(store, 1650):
-        pid = store.add_publish_record(video["id"], "gate", "blocked_quota", "", "", visibility,
-                                       {"quota_today": YouTubeProvider.quota_today(store),
-                                        "needed": 1650, "note": "daily YouTube quota nearly exhausted — publish reserved, will retry after reset (midnight Pacific)"})
-        store.log_event("publish_blocked_quota", "Publish blocked: daily YouTube quota reserve reached", video_id=video["id"], actor="autopilot")
-        return {"status": "blocked_quota", "record_id": pid}
+        return _gate_record(store, video, "blocked_quota", visibility,
+                            {"quota_today": YouTubeProvider.quota_today(store), "needed": 1650,
+                             "note": "daily YouTube quota nearly exhausted — publish reserved, will retry after reset (midnight Pacific)"},
+                            event="publish_blocked_quota",
+                            msg="Publish blocked: daily YouTube quota reserve reached")
     provider = yt if yt.connected() else SimulatorProvider()
     return provider.publish(store, video, visibility)

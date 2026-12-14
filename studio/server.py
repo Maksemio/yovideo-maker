@@ -32,6 +32,10 @@ store = Store()
 _recovered_ids = store.recover_interrupted()
 if _recovered_ids:
     logger.info("recovered %d interrupted job(s) to queued", len(_recovered_ids))
+# Snapshot dispatchable ids NOW, before the scheduler thread can create new
+# jobs (boot race: dispatching a job the tick also owns = duplicate run).
+_BOOT_DISPATCH_IDS = list(_recovered_ids or []) + [
+    j["id"] for j in store.list_jobs(limit=200) if j["state"] == "queued" and j["id"] not in (_recovered_ids or [])]
 pipeline = ProductionPipeline(store, store.data_dir)
 _autopilot_thread = start_background(store, lambda jid: pipeline.run(jid))
 
@@ -175,6 +179,7 @@ def health():
     _st = dict(_autopilot_mod.SCHEDULER_STATE)
     _st["thread_alive"] = bool(_autopilot_thread and _autopilot_thread.is_alive())
     _st["tick_age_sec"] = round(_time.time() - _st["last_tick_at"], 1) if _st["last_tick_at"] else None
+    # ok = server responding; scheduler staleness is exposed via tick_age_sec/note
     return {"ok": True, "strict_free_mode": store.strict_free_mode,
             "ffmpeg": _hardware_cached()["ffmpeg_available"],
             "scheduler": _st,
@@ -329,19 +334,22 @@ def _dispatch_queued():
     production lock (one at a time). Cancelled jobs are never dispatched;
     the user's cancel button clears the queue, so nothing resurrects
     against their will."""
-    # stranded producing ideas (job died with server): back to queued
+    # stranded producing ideas: reset ONLY those with no queued/running job
+    # for the same topic (a live job will close its own idea loop in _run_job)
     try:
-        _job_states = {j["id"]: j["state"] for j in store.list_jobs(limit=200)}
+        _live_topics = {(j.get("payload") or {}).get("topic") for j in store.list_jobs(limit=200)
+                        if j["state"] in ("queued", "running")}
         for ch in store.list_channels():
             for idea in store.list_ideas(ch["id"]):
-                if idea.get("status") == "producing":
+                if idea.get("status") == "producing" and idea.get("topic") not in _live_topics:
                     store.update_idea_status(idea["id"], "queued")
     except Exception:
         logger.exception("stranded-idea reset failed")
-    for j in store.list_jobs(limit=200):
-        if j["state"] == "queued":
-            threading.Thread(target=_run_job, args=(j["id"],), daemon=True).start()
-            logger.info("dispatching queued job %s", j["id"])
+    for jid in _BOOT_DISPATCH_IDS:
+        j = store.get_job(jid)
+        if j and j["state"] == "queued":
+            threading.Thread(target=_run_job, args=(jid,), daemon=True).start()
+            logger.info("dispatching queued job %s", jid)
 
 
 _dispatch_queued()
@@ -594,8 +602,17 @@ def research_report(body: ResearchIn, request: Request):
     niche = body.niche or (ch or {}).get("niche", "")
     tier = _tier(ch["id"] if ch else None)
     vids = store.list_competitor_videos(ch["id"] if ch else None)
+    try:
+        _own_rows = research_engine.analyze_performance(store.list_videos(limit=200), store.list_snapshots())["videos"]
+    except Exception:
+        _own_rows = []
+    _prof = {}
+    try:
+        _prof = json.loads(store.feature(f"CHANNEL_PROFILE:{ch['id']}", "") or "{}") if ch else {}
+    except Exception:
+        _prof = {}
     report = research_engine.deep_research_report(body.topic, niche, tier, vids,
-                                                   store.list_videos(), body.target_minutes)
+                                                   _own_rows, body.target_minutes, profile=_prof)
     rid = store.add_research_report(ch["id"], body.topic, tier, report)
     idea_id = None
     if body.queue:
@@ -680,8 +697,17 @@ def schedule_run_now(sid: str, request: Request):
         try:
             result = Autopilot(store).run_one(sched, sched["channel_id"], lambda jid: pipeline.run(jid))
             cfg = {**(sched.get("config") or {}), "_last_outcome": str(result)[:300], "_last_at": _time.time()}
+            _rs = (result.get("production") or {}).get("result_status") or result.get("result_status")
+            _transient = bool(result.get("error")) or (isinstance(_rs, str) and (_rs.startswith("paused") or _rs == "error"))
+            if _transient:
+                _rc = int((sched.get("config") or {}).get("_retry_count", 0)) + 1
+                cfg["_retry_count"] = _rc
+                cfg["_retry_at"] = round(_time.time() + min(900 * (2 ** (_rc - 1)), 7200), 1)
+            else:
+                cfg.pop("_retry_at", None)
+                cfg.pop("_retry_count", None)
+                store.touch_schedule(sid)
             store.upsert_schedule(sched["channel_id"], sched["kind"], cfg, enabled=bool(sched.get("enabled")))
-            store.touch_schedule(sid)
             store.log_event("schedule_run_now", f"Ran {sched['kind']} cycle now: {str(result)[:160]}",
                             channel_id=sched["channel_id"], actor="user")
         except Exception as e:

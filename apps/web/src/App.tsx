@@ -522,7 +522,8 @@ function IntelligencePanel() {
                   <td>{r.views?.toLocaleString?.() ?? r.views}</td>
                   <td>{r.ctr_percent != null ? `${r.ctr_percent}%` : '—'}</td>
                   <td>{r.retention_pct != null ? `${r.retention_pct}%` : '—'}</td>
-                  <td>{r.retention_pct != null && r.retention_pct < 35 ? <span className="badge warn">weak hook</span>
+                  <td>{r.ctr_percent == null && r.retention_pct == null ? <span className="badge">no data yet</span>
+                    : r.retention_pct != null && r.retention_pct < 35 ? <span className="badge warn">weak hook</span>
                     : r.ctr_percent != null && L.median_ctr_percent && r.ctr_percent < 0.6 * L.median_ctr_percent ? <span className="badge warn">weak packaging</span>
                     : <span className="badge ok">healthy</span>}</td>
                 </tr>

@@ -13,6 +13,7 @@ import csv
 import io
 import json
 import re
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 
@@ -585,6 +586,12 @@ def refresh_competitor_stats(store, channel_id: str, yt=None, per_channel: int =
     competitor_videos.raw + time-series snapshots. Best-effort, quota-guarded."""
     out = {"competitors": 0, "videos_updated": 0}
     try:
+        _last_ref = float(store.feature(f"LAST_COMPETITOR_REFRESH:{channel_id}", "0") or 0)
+        if time.time() - _last_ref < 20 * 3600:
+            return {"competitors": 0, "videos_updated": 0, "skipped": "fresh"}
+    except Exception:
+        pass
+    try:
         from .publishing import YouTubeProvider
         yt = yt or YouTubeProvider(store)
         if not yt.connected() or not YouTubeProvider.quota_ok(store, 300):
@@ -684,6 +691,18 @@ def compute_channel_profile(videos: list[dict], snapshots: list[dict]) -> dict:
         if _rets:
             _rets.sort()
             profile["median_retention_pct"] = round(_rets[len(_rets) // 2], 1)
+        # Thumbnail variant attribution: avg CTR per variant (needs >=2 videos each)
+        _var_ctr: dict = {}
+        _meta_by_id = {v["id"]: (v.get("metadata") or {}) for v in videos}
+        for r in rows:
+            if r.get("latest_ctr_percent") is None:
+                continue
+            _var = (_meta_by_id.get(r["video_id"]) or {}).get("thumbnail_variant")
+            if _var is not None:
+                _var_ctr.setdefault(_var, []).append(r["latest_ctr_percent"])
+        _vc = {k: sum(v) / len(v) for k, v in _var_ctr.items() if len(v) >= 2}
+        profile["best_thumbnail_variant"] = max(_vc, key=_vc.get) if _vc else None
+        profile["thumbnail_variant_ctr"] = {str(k): round(v, 2) for k, v in _vc.items()}
     return profile
 
 

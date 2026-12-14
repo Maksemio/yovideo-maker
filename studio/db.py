@@ -160,6 +160,13 @@ class Store:
                           ("permissions_json", "TEXT DEFAULT '{}'")]:
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE channels ADD COLUMN {name} {ddl}")
+        for _col, _ddl in (("video_id", "TEXT"), ("variant", "TEXT")):
+            _cols = {r[1] for r in self.conn.execute("PRAGMA table_info(experiments)").fetchall()}
+            if _col not in _cols:
+                try:
+                    self.conn.execute(f"ALTER TABLE experiments ADD COLUMN {_col} {_ddl}")
+                except Exception:
+                    pass
         vcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(videos)")}
         if "published_at" not in vcols:
             self.conn.execute("ALTER TABLE videos ADD COLUMN published_at REAL")
@@ -409,7 +416,7 @@ class Store:
             rows = self.conn.execute("SELECT * FROM competitors ORDER BY created_at").fetchall()
         return [dict(r) for r in rows]
 
-    _METRIC_KEYS = ("views", "likes", "comments", "duration_sec", "tags", "ctr_percent")
+    _METRIC_KEYS = ("views", "likes", "comments", "duration_sec", "tags", "ctr_percent", "velocity_per_day")
 
     def upsert_competitor_video(self, competitor_id: str, external_id: str, title: str = "", url: str = "", published_at: str = "", raw: dict | None = None) -> None:
         """Merge-not-clobber: an RSS poll (title-only raw) must never erase
@@ -606,10 +613,11 @@ class Store:
             out.append(d)
         return out
 
-    def add_experiment(self, channel_id: str, hypothesis: str, changed_variable: str = "", expected: str = "") -> str:
+    def add_experiment(self, channel_id: str, hypothesis: str, changed_variable: str = "", expected: str = "",
+                         video_id: str | None = None, variant: str | None = None) -> str:
         eid = uuid.uuid4().hex[:16]
-        self.conn.execute("INSERT INTO experiments(id,channel_id,hypothesis,changed_variable,expected,created_at) VALUES(?,?,?,?,?,?)",
-                          (eid, channel_id, hypothesis, changed_variable, expected, time.time()))
+        self.conn.execute("INSERT INTO experiments(id,channel_id,hypothesis,changed_variable,expected,video_id,variant,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          (eid, channel_id, hypothesis, changed_variable, expected, video_id, variant, time.time()))
         self.conn.commit()
         return eid
 

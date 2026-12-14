@@ -540,7 +540,7 @@ def _probe_duration(path: Path, ffprobe: str | None) -> float | None:
 
 
 def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, caption_mode: str,
-                 profile: str = "clean", seg_dur: float | None = None) -> str:
+                 profile: str = "clean", seg_dur: float | None = None, w: int = 0, h: int = 0) -> str:
     """Content hash for segment cache: image identity + captions + style.
     (Old key was index+duration only — regenerated images/captions were
     silently ignored because stale segments were reused.)"""
@@ -554,7 +554,8 @@ def _segment_key(idx: int, sc: dict, chunks: list[dict], style: dict | None, cap
                         caption_mode, repr(sorted((style or {}).items())),
                         ",".join(sc.get("atmosphere") or []),
                         profile, f"{seg_dur or sc['duration']:.2f}",
-                        ";".join(c["text"] for c in chunks)])
+                        f"{w}x{h}@30",
+                        ";".join(f"{c['text']}@{c.get('start', 0):.2f}+{c.get('duration', 0):.2f}" for c in chunks)])
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
@@ -567,7 +568,7 @@ def _encode_segment(ffmpeg: str, encoder: str, idx: int, sc: dict, workdir: Path
     chunks = (caption_chunks(sc, max_chars=20, max_dur=1.4)
               if (caption_style or {}).get("preset") == "karaoke" else caption_chunks(sc)) \
         if caption_mode in ("burned", "both") else []
-    key = _segment_key(idx, sc, chunks, caption_style, caption_mode, profile, _seg_dur)
+    key = _segment_key(idx, sc, chunks, caption_style, caption_mode, profile, _seg_dur, width, height)
     seg = workdir / f"seg_{idx:04d}_{key}.mp4"
     ffprobe = shutil.which("ffprobe")
     got = _probe_duration(seg, ffprobe)
@@ -659,7 +660,34 @@ def _assemble_cinematic(ffmpeg: str, seg_paths: list[Path], durations: list[floa
     cmd = [ffmpeg, "-y", "-v", "error"] + inputs + \
           ["-filter_complex", filt, "-map", "[vout]", "-an"] + encoder_args(enc, height, "final") + [str(out)]
     _run(cmd)
-    return out
+    return out, enc
+
+
+def _assemble_hardcut_trimmed(ffmpeg: str, seg_paths: list[Path], durations: list[float],
+                              workdir: Path, width: int, height: int) -> tuple[Path, str]:
+    """Fallback when xfade assembly fails: re-encode segments WITHOUT their
+    +0.5s head extensions (trimmed) and hard-concat — total runtime stays
+    exactly sum(narration durations), never the drifted concat-copy."""
+    out = workdir / "_assembled.mp4"
+    inputs: list[str] = []
+    for pth in seg_paths:
+        inputs += ["-i", str(pth)]
+    filt_parts = []
+    for i in range(len(seg_paths)):
+        head = XFADE_DUR if i > 0 else 0.0
+        filt_parts.append(f"[{i}:v]trim=start={head:.3f}:duration={durations[i]:.3f},setpts=PTS-STARTPTS[v{i}]")
+    filt = ";".join(filt_parts) + ";" + "".join(f"[v{i}]" for i in range(len(seg_paths))) +            f"concat=n={len(seg_paths)}:v=1:a=0,format=yuv420p[vout]"
+    enc = "libx264"
+    try:
+        r = subprocess.run([ffmpeg, "-encoders"], capture_output=True, text=True, timeout=30)
+        if "h264_videotoolbox" in (r.stdout or ""):
+            enc = "h264_videotoolbox"
+    except Exception:
+        pass
+    cmd = [ffmpeg, "-y", "-v", "error"] + inputs + \
+          ["-filter_complex", filt, "-map", "[vout]", "-an"] + encoder_args(enc, height, "final") + [str(out)]
+    _run(cmd)
+    return out, enc
 
 
 def render_video(scenes: list[dict], workdir: Path, out_path: Path,
@@ -708,17 +736,14 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
         seg_paths = list(ex.map(_one, list(enumerate(scenes))))
 
+    _used_encoder = encoder
     if _cinematic:
         try:
-            joined_v = _assemble_cinematic(ffmpeg, seg_paths, _durations, workdir, width, height)
+            joined_v, _used_encoder = _assemble_cinematic(ffmpeg, seg_paths, _durations, workdir, width, height)
         except Exception:
             import logging as _lg
-            _lg.getLogger("yovideo.render").exception("cinematic assembly failed — falling back to hard-cut concat")
-            concat_list = workdir / "concat.txt"
-            concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in seg_paths))
-            joined_v = workdir / "_joined_v.mp4"
-            _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                  "-c", "copy", str(joined_v)])
+            _lg.getLogger("yovideo.render").exception("cinematic assembly failed — falling back to trimmed hard-cut re-encode")
+            joined_v, _used_encoder = _assemble_hardcut_trimmed(ffmpeg, seg_paths, _durations, workdir, width, height)
     else:
         concat_list = workdir / "concat.txt"
         concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in seg_paths))
@@ -774,7 +799,18 @@ def render_video(scenes: list[dict], workdir: Path, out_path: Path,
     _run([ffmpeg, "-y", "-v", "error", "-i", str(joined_v), "-i", str(narr), "-i", str(ass),
           "-map", "0:v", "-map", "1:a", *sub_args,
           "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-          "-metadata", f"encoder={encoder}", str(out_path)], cwd=workdir)
+          "-metadata", f"encoder={_used_encoder if _cinematic else encoder}", str(out_path)], cwd=workdir)
+    try:
+        (workdir / "_encoder.txt").write_text(_used_encoder if _cinematic else encoder)
+    except Exception:
+        pass
+    # prune bulky intermediates (segments + caption cards) after success —
+    # resumability only matters until the final file exists
+    try:
+        for _f in list(workdir.glob("seg_*.mp4")) + list(workdir.glob("cap_*.png")):
+            _f.unlink(missing_ok=True)
+    except Exception:
+        pass
     return out_path
 
 

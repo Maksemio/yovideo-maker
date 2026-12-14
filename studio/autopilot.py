@@ -321,8 +321,10 @@ class Autopilot:
                 self.store.log_event("research_fallback",
                                      f"Research fallback idea queued (best available, score {rep.get('score')}): {topic}",
                                      channel_id=channel_id, actor="autopilot")
+            _polls = [r for r in results if isinstance(r, dict) and "ok" in r]
             return {"cycle": "research", "competitors": len(results),
                     "ok": sum(1 for r in results if r.get("ok")), "ideas_created": created,
+                    "poll_failed": bool(_polls) and all(not r.get("ok") for r in _polls),
                     "fallback_idea": fallback, "results": results}
         except Exception as e:
             logger.exception("research cycle crashed")
@@ -362,7 +364,11 @@ class Autopilot:
                             if _an:
                                 api_stats[_vid] = {**(api_stats.get(_vid) or {}), **_an}
                                 for _snap in self.store.list_snapshots(_vid):
-                                    if (_snap.get("metrics") or {}).get("ctr_percent") is None and _an.get("ctr_percent") is not None:
+                                    # Only backfill mature checkpoints: stamping a
+                                    # 30-day cumulative CTR into 0h/1h would corrupt them.
+                                    if _snap.get("checkpoint") in ("24h", "7d", "14d", "30d") \
+                                            and (_snap.get("metrics") or {}).get("ctr_percent") is None \
+                                            and _an.get("ctr_percent") is not None:
                                         self.store.update_snapshot_metrics(_vid, _snap["checkpoint"], _an)
                         except AnalyticsBlocked as _ab:
                             _analytics_blocked = True
@@ -408,6 +414,52 @@ class Autopilot:
                                                  "note": "no external metrics source connected/imported for this checkpoint"},
                                             source="autopilot-local")
                     created += 1
+        # Auto-experiments: turn measured mistakes into tracked variants.
+        try:
+            _an = research_engine.analyze_performance(self.store.list_videos(limit=200), self.store.list_snapshots())
+            _rows = [r for r in _an["videos"] if r.get("latest_views") is not None]
+            _ctrs = sorted(r["latest_ctr_percent"] for r in _rows if r.get("latest_ctr_percent") is not None)
+            _med_ctr = _ctrs[len(_ctrs) // 2] if _ctrs else None
+            _dur_map = {v["id"]: (v.get("duration_sec") or 0) for v in self.store.list_videos(limit=200)}
+            _meta_map = {v["id"]: (v.get("metadata") or {}) for v in self.store.list_videos(limit=200)}
+            _open = {(e.get("video_id"), e.get("changed_variable")) for e in self.store.list_experiments(channel_id) if not e.get("decision")}
+            for r in _rows:
+                _vid = r["video_id"]
+                if _med_ctr and r.get("latest_ctr_percent") is not None and r["latest_ctr_percent"] < 0.6 * _med_ctr \
+                        and (_vid, "thumbnail_variant") not in _open:
+                    _cur = int((_meta_map.get(_vid) or {}).get("thumbnail_variant") or 0)
+                    self.store.add_experiment(
+                        channel_id,
+                        f"CTR {r['latest_ctr_percent']}% vs median {_med_ctr}% — packaging is the constraint",
+                        "thumbnail_variant", "Next video CTR >= channel median",
+                        video_id=_vid, variant=f"thumbnail_variant:{(_cur + 1) % 3}")
+                    _open.add((_vid, "thumbnail_variant"))
+                _d = _dur_map.get(_vid, 0) or 0
+                _ret = (100 * r["latest_avg_view_duration_sec"] / _d) if (_d and r.get("latest_avg_view_duration_sec")) else None
+                if _ret is not None and _ret < 35 and (_vid, "hook_frontload") not in _open:
+                    self.store.add_experiment(
+                        channel_id,
+                        f"Retention {_ret}% — viewers drop early; hook may be too slow",
+                        "hook_frontload", "Next video retention >= 35%",
+                        video_id=_vid, variant="hook_frontload:1")
+                    _open.add((_vid, "hook_frontload"))
+            # Decisions: open experiments whose video reached the 7d checkpoint
+            _by_id = {r["video_id"]: r for r in _rows}
+            for e in self.store.list_experiments(channel_id):
+                if e.get("decision") or not e.get("video_id"):
+                    continue
+                _snaps = [s for s in self.store.list_snapshots(e["video_id"]) if s.get("checkpoint") == "7d"]
+                if not _snaps:
+                    continue
+                _r = _by_id.get(e["video_id"])
+                _obs = f"CTR {_r.get('latest_ctr_percent') if _r else '?'}% at 7d"
+                _dec = "win — apply to future videos" if (_r and _med_ctr and (r.get("latest_ctr_percent") or 0) >= _med_ctr) else "lose — rotate another variant"
+                try:
+                    self.store.update_experiment(e["id"], observed=_obs, decision=_dec)
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning("auto-experiment wiring failed: %s", e)
         # Distill learned ChannelProfile for future scoring decisions
         try:
             _prof = research_engine.compute_channel_profile(
@@ -490,6 +542,12 @@ class Autopilot:
             self.store.update_idea_status(idea["id"], "producing")
             try:
                 result = pipeline_run(job["id"])
+            except InterruptedError:
+                # User cancelled: idea goes back to queued for a FUTURE cycle,
+                # but this cycle's slot is stamped (cancel means stop today).
+                self.store.update_idea_status(idea["id"], "queued")
+                return {"cycle": "production", "idea_id": idea["id"], "job_id": job["id"],
+                        "result_status": "cancelled", "fallback": _fallback}
             except Exception as e:
                 # retry next cycle; idea returns to queued instead of stranding.
                 # (last_run_at is only stamped on recorded attempts now, and the
@@ -501,7 +559,7 @@ class Autopilot:
             _rs = result.get("status") or ""
             if _rs == "done":
                 self.store.update_idea_status(idea["id"], "produced")
-            elif _rs.startswith("paused") or _rs in ("cancelled", "error"):
+            elif _rs.startswith("paused") or _rs in ("cancelled", "error"):  # transient or user-cancelled: requeue idea
                 self.store.update_idea_status(idea["id"], "queued")  # transient: retry next cycle
             else:
                 self.store.update_idea_status(idea["id"], "failed")
@@ -655,6 +713,12 @@ class Autopilot:
         finally:
             self._tick_lock.release()
 
+    def _outbox_state(self, video_id: str) -> dict:
+        try:
+            return research_engine.json.loads(self.store.feature(f"PUBLISH_OUTBOX:{video_id}", "") or "{}")
+        except Exception:
+            return {}
+
     def _retry_pending_publishes(self, limit: int = 3) -> int:
         """Publish outbox: videos that rendered + passed QC but whose upload
         was quota-blocked or errored get retried every tick (quota permitting)
@@ -662,6 +726,7 @@ class Autopilot:
         retried = 0
         try:
             from .publishing import publish_video
+            _attempts = 0
             for v in self.store.list_videos(limit=200):
                 if retried >= limit:
                     break
@@ -675,16 +740,38 @@ class Autopilot:
                     continue
                 if any(r["status"] == "blocked_qc" for r in recs):
                     continue  # QC gate: never auto-retry
+                _st = self._outbox_state(v["id"])
+                if _st.get("next_retry_at") and time.time() < float(_st["next_retry_at"]):
+                    continue  # backing off
+                if int(_st.get("attempts", 0)) >= 5:
+                    continue  # dead-lettered (logged once below via attempts marker)
+                _attempts += 1
                 try:
                     res = publish_video(self.store, v)
                 except Exception as e:
+                    res = {"status": "publish_error", "error": str(e)[:200]}
                     logger.warning("publish outbox retry failed for %s: %s", v["id"][:8], e)
-                    continue
-                if res.get("status") in ("uploaded", "simulated"):
+                _status = res.get("status")
+                if _status in ("uploaded", "simulated"):
                     retried += 1
+                    self.store.set_feature(f"PUBLISH_OUTBOX:{v['id']}", "{}")
                     self.store.log_event("publish_retried",
-                                         f"Outbox publish succeeded: {v.get('title') or v.get('topic')} ({res.get('status')})",
+                                         f"Outbox publish succeeded: {v.get('title') or v.get('topic')} ({_status})",
                                          channel_id=v.get("channel_id"), video_id=v["id"], actor="autopilot")
+                else:
+                    _n = int(_st.get("attempts", 0)) + 1
+                    _backoff = min(900 * (2 ** (_n - 1)), 7200)
+                    self.store.set_feature(f"PUBLISH_OUTBOX:{v['id']}", research_engine.json.dumps(
+                        {"attempts": _n, "next_retry_at": round(time.time() + _backoff, 1), "last_status": _status}))
+                    if _n >= 5:
+                        self.store.log_event("publish_dead_letter",
+                                             f"Publish gave up after 5 attempts ({_status}): {v.get('title') or v.get('topic')} — manual Publish in Library still works",
+                                             channel_id=v.get("channel_id"), video_id=v["id"], actor="autopilot")
+                        try:
+                            from .notify import notify as _nt
+                            _nt("YoVideo Maker — publish failed", f"{v.get('title') or v.get('topic')}: {_status} after 5 attempts")
+                        except Exception:
+                            pass
         except Exception as e:
             logger.warning("publish outbox sweep failed: %s", e)
         return retried
@@ -727,8 +814,13 @@ class Autopilot:
                     # error results keep the slot unconsumed and back off 15m.
                     _rs = (result.get("production") or {}).get("result_status") or result.get("result_status")
                     _has_err = bool(result.get("error")) or bool((result.get("production") or {}).get("error")) \
-                        or bool((result.get("research") or {}).get("error"))
-                    if _has_err or (isinstance(_rs, str) and (_rs.startswith("paused") or _rs == "error")):
+                        or bool((result.get("research") or {}).get("error")) \
+                        or bool((result.get("snapshots") or {}).get("error")) \
+                        or bool((result.get("research") or {}).get("poll_failed"))
+                    if _rs == "cancelled":
+                        _transient = False  # user said stop: slot consumed, no 15-min resurrect
+                        self.store.touch_schedule(sched["id"])
+                    elif _has_err or (isinstance(_rs, str) and (_rs.startswith("paused") or _rs == "error")):
                         _transient = True
                     else:
                         self.store.touch_schedule(sched["id"])
@@ -742,9 +834,28 @@ class Autopilot:
                 try:
                     cfg2 = {**cfg, "_last_outcome": outcome, "_last_at": round(now, 1)}
                     if _transient:
-                        cfg2["_retry_at"] = round(now + 900, 1)  # 15-min backoff, slot unconsumed
+                        _rc = int(cfg.get("_retry_count", 0)) + 1
+                        cfg2["_retry_count"] = _rc
+                        if _rc >= 5:
+                            # dead-letter: stamp the slot, stop retrying, tell the user
+                            try:
+                                self.store.touch_schedule(sched["id"])
+                            except Exception:
+                                pass
+                            cfg2.pop("_retry_at", None)
+                            try:
+                                self.store.log_event("cycle_dead_letter",
+                                                     f"{kind} cycle gave up after {_rc} transient failures: {outcome}",
+                                                     channel_id=ch["id"], actor="autopilot")
+                                from .notify import notify as _nt2
+                                _nt2("YoVideo Maker — cycle failed", f"{kind}: {outcome}"[:120])
+                            except Exception:
+                                pass
+                        else:
+                            cfg2["_retry_at"] = round(now + min(900 * (2 ** (_rc - 1)), 7200), 1)
                     else:
                         cfg2.pop("_retry_at", None)
+                        cfg2.pop("_retry_count", None)
                     self.store.upsert_schedule(ch["id"], kind, cfg2, enabled=bool(sched.get("enabled")))
                 except Exception:
                     logger.exception("failed to persist cycle outcome for %s", kind)
