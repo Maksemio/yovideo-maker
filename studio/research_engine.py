@@ -737,9 +737,11 @@ def analyze_performance(videos: list[dict], snapshots: list[dict]) -> dict:
         ctrs = [s["metrics"]["ctr_percent"] for s in snaps if s["metrics"].get("ctr_percent") is not None]
         durs = [s["metrics"]["avg_view_duration_sec"] for s in snaps
                 if s["metrics"].get("avg_view_duration_sec") is not None]
+        _likes = [s["metrics"].get("likes") for s in snaps if s["metrics"].get("likes") is not None]
         rows.append({"video_id": v["id"], "title": v.get("title") or v.get("topic"),
                      "status": v.get("status"), "quality_score": v.get("quality_score"),
                      "snapshots": len(snaps), "latest_views": views[-1] if views else None,
+                     "latest_likes": _likes[-1] if _likes else None,
                      "latest_ctr_percent": ctrs[-1] if ctrs else None,
                      "latest_avg_view_duration_sec": durs[-1] if durs else None})
     with_views = [r for r in rows if r["latest_views"] is not None]

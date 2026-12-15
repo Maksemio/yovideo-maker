@@ -365,10 +365,12 @@ class Autopilot:
                                 api_stats[_vid] = {**(api_stats.get(_vid) or {}), **_an}
                                 for _snap in self.store.list_snapshots(_vid):
                                     # Only backfill mature checkpoints: stamping a
-                                    # 30-day cumulative CTR into 0h/1h would corrupt them.
+                                    # 30-day cumulative metric into 0h/1h would corrupt them.
+                                    # (CTR no longer exists in the Analytics API —
+                                    # AVD is the backfill trigger now.)
                                     if _snap.get("checkpoint") in ("24h", "7d", "14d", "30d") \
-                                            and (_snap.get("metrics") or {}).get("ctr_percent") is None \
-                                            and _an.get("ctr_percent") is not None:
+                                            and (_snap.get("metrics") or {}).get("avg_view_duration_sec") is None \
+                                            and _an.get("avg_view_duration_sec") is not None:
                                         self.store.update_snapshot_metrics(_vid, _snap["checkpoint"], _an)
                         except AnalyticsBlocked as _ab:
                             _analytics_blocked = True
@@ -650,6 +652,9 @@ class Autopilot:
                     _mistakes.append(f"“{r['title']}” — viewers hold only {_ret}% ({round(r['latest_avg_view_duration_sec'])}s avg). Fix: stronger cold-open hook, mystery stated in first 30s.")
                 if _med_views and r["latest_views"] < 0.5 * _med_views:
                     _mistakes.append(f"“{r['title']}” — views lag the channel median. Fix: study the topic/title of your top videos before repeating this angle.")
+                _eng = (100.0 * r["latest_likes"] / r["latest_views"]) if (r.get("latest_likes") is not None and r.get("latest_views")) else None
+                if _eng is not None and _eng < 0.5:
+                    _mistakes.append(f"“{r['title']}” — engagement near zero ({r['latest_likes']} likes / {r['latest_views']} views). Fix: raise emotional stakes in the script — curiosity alone does not earn likes when the payoff feels flat.")
                 if _ret is not None and _ret >= 50:
                     _working.append(f"“{r['title']}” — {_ret}% retention holds viewers. Keep this structure/hook style.")
                 if r.get("latest_ctr_percent") is not None and _med_ctr and r["latest_ctr_percent"] >= 1.3 * _med_ctr:
