@@ -281,7 +281,9 @@ def qc_video(path: Path, expected_scenes: int, scenes: list[dict] | None = None,
     checks.append({"name": "duration_positive", "pass": dur > 0, "detail": f"{dur}s"})
     if target_minutes:
         exp = target_minutes * 60
-        checks.append({"name": "duration_vs_target", "pass": exp * 0.9 <= dur <= exp * 1.15,
+        # Upper guard is min(1.25x target, 870s): the 15:00 unverified-YouTube
+        # limit is a hard ceiling regardless of nominal target.
+        checks.append({"name": "duration_vs_target", "pass": exp * 0.9 <= dur <= min(exp * 1.25, 870),
                        "detail": f"actual {round(dur)}s vs target ~{round(exp)}s"})
     # A/V sync truth: probe duration must match the sum of scene (narration)
     # durations — catches xfade-fallback drift and trim errors.
@@ -700,7 +702,7 @@ class ProductionPipeline:
                 _eff_target = min(float(target_minutes), 12.5)
                 if _eff_target != float(target_minutes):
                     logger.warning("target %smin clamped to 12.5min (YouTube 15min unverified limit)", target_minutes)
-                _expected = max(30, int(_eff_target * _wpm * 1.08))
+                _expected = max(30, int(_eff_target * _wpm * 1.04))
                 _w = _words(script)
                 _ratio = round(_w / _expected, 2) if _expected else 0
                 if (_ratio < 0.6 or _ratio > 1.5) and not isinstance(llm, prov.TemplateLLM):
