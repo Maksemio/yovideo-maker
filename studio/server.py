@@ -1153,24 +1153,32 @@ def regen_image(job_id: str, idx: int, request: Request):
     sb = cp.get("storyboard") or []
     if idx >= len(sb):
         raise HTTPException(404, "scene not found")
-    from .providers import get_image_provider, ProceduralImageProvider, get_upscaler, stable_seed
+    from .providers import (get_image_provider, ProceduralImageProvider, get_upscaler, stable_seed,
+                            sanitize_brief, clean_panel_edges, center_crop_image, scene_seed, matched_character)
     vdir = store.data_dir / "videos" / cp.get("video_id", "")
     img_path = vdir / f"scene_{idx:04d}.png"
     raw_path = vdir / f"scene_{idx:04d}_raw.png"
     provider = get_image_provider(store=store)
     _brand = (store.get_channel(j["channel_id"]) or {}).get("brand_json") or {}
-    _prompt = (cp.get("enhanced_prompts") or {}).get(str(idx)) or sb[idx]["image_prompt"]
+    _prompt = (cp.get("enhanced_prompts_v2") or cp.get("enhanced_prompts") or {}).get(str(idx)) or sb[idx]["image_prompt"]
+    _prompt = sanitize_brief(_prompt)
     _vid = store.get_video(cp.get("video_id", "")) or {}
     _res = (_vid.get("metadata") or {}).get("resolution") or "1280x720"
     try:
         _tw, _th = (int(x) for x in _res.lower().split("x"))
     except Exception:
         _tw, _th = 1280, 720
+    _bible = cp.get("character_bible") or []
+    _char = matched_character(_prompt, sb[idx].get("narration", ""), _bible)
+    _prior = len([a for a in store.list_assets(cp.get("video_id", "")) if a.get("kind") == "image" and a.get("scene_index") == idx])
+    _seed = scene_seed(cp.get("video_id", ""), idx, _char, _prior + 1)
     try:
         try:
-            provider.generate(_prompt, raw_path, width=1024, height=576, seed=stable_seed(_prompt))
+            provider.generate(_prompt, raw_path, width=1152, height=648, seed=_seed)
         except TypeError:
-            provider.generate(_prompt, raw_path, width=1024, height=576)
+            provider.generate(_prompt, raw_path, width=1152, height=648)
+        center_crop_image(raw_path, 1024, 576)
+        clean_panel_edges(raw_path)
         used = getattr(provider, "id", "diffusers")
         get_upscaler().upscale(raw_path, _tw, _th, img_path)
     except Exception:

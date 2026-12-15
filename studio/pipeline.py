@@ -860,7 +860,7 @@ class ProductionPipeline:
             # (ESRGAN) to the 2K target — lower activation RAM than 720p/1080p
             # generation, and the upscaler restores the detail that matters.
             if target_h <= 1440:
-                gen_w, gen_h = 1024, 576
+                gen_w, gen_h = 1152, 648  # oversize: center-crop to 1024x576 drops edge glyphs
             else:
                 gen_w, gen_h = 1280, 720
             upscaler = prov.get_upscaler()
@@ -952,8 +952,9 @@ class ProductionPipeline:
                     prov.ProceduralImageProvider().generate(sc["image_prompt"], raw_path)
                     prov_used = "procedural-pillow (fallback)"
                 # deterministic glyph cleanup on the RAW panel (before upscale
-                # sharpens anything): bottom strip clone-blend kills corner pseudo-text
+                # sharpens anything): center-crop margins, then bottom-strip clone-blend
                 try:
+                    prov.center_crop_image(raw_path, 1024, 576)
                     prov.clean_panel_edges(raw_path)
                 except Exception:
                     pass

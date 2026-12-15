@@ -387,17 +387,8 @@ class ProceduralImageProvider:
             col = (rng.randint(180, 255), rng.randint(180, 255), rng.randint(200, 255), rng.randint(18, 60))
             draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col)
         draw.line([(0, int(height * 0.72)), (width, int(height * 0.62))], fill=(255, 255, 255, 70), width=3)
-        # keyword typography (short prompt words)
-        words = [w for w in prompt.replace("—", " ").split() if len(w) > 3][:4]
-        text = " ".join(words).upper()[:42]
-        try:
-            from .fonts import caption_font
-            font = caption_font(max(28, height // 16))
-        except Exception:
-            font = ImageFont.load_default(size=44)
-        tw = draw.textlength(text, font=font) if text else 0
-        draw.rectangle([40, height - 150, 58 + tw + 18, height - 60], fill=(0, 0, 0, 90))
-        draw.text((58, height - 138), text, fill=(255, 255, 255), font=font)
+        # NO text of any kind is ever drawn into generated art (user rule:
+        # images must be picture-only — shapes, light and texture only).
         img = img.filter(ImageFilter.GaussianBlur(radius=0.6))
         out_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(out_path, "PNG")
@@ -825,10 +816,14 @@ def scene_seed(video_id: str, scene_index: int, matched_character: str | None, v
 
 _TEXTY_SUBS = [
     (r"\b\w*\s*screens?\s+(showing|displaying|with)\b[^,.;]*", "glowing abstract light patterns, no markings"),
-    (r"\b(signs?|posters?|billboards?|labels?|logos?|headlines?|banners?)\b", "blank unmarked surfaces"),
+    (r"\b(screens?|monitors?|displays?|terminals?|consoles?|dashboards?|tablets?|laptops?|computers?|televisions?|tvs?|hud|heads-up displays?|interfaces?|holograms?|holographic \w+)\b", "glowing abstract light patterns, no markings"),
+    (r"\b(clocks?|watches|watch faces?|dials?|gauges?|meters?|instruments?|timers?|chronometers?)\b", "abstract circular mechanism with glowing rings, no markings"),
+    (r"\b(maps?|charts?|graphs?|diagrams?|blueprints?|documents?|papers?|pages?|books?|magazines?|scrolls?|manuscripts?|manuals?|newspapers?|calendars?)\b", "plain unmarked surfaces"),
+    (r"\b(signage|signpost|placard|plaque|insignia|badges?|patches|decals?|stickers?|stamps?|seals?|name ?tags?|nameplates?)\b", "plain unmarked surfaces"),
+    (r"\b(lettering|inscriptions?|engravings?|graffiti|calligraphy|handwriting|typography|wording|numerals|glyphs?|runes?|barcodes?|licen[cs]e plates?)\b", "abstract patterns"),
+    (r"\b(signs?|posters?|billboards?|labels?|logos?|headlines?|banners?)\b", "plain unmarked surface"),
     (r"\b(text|writing|words|letters|numbers|digits)\b", "abstract patterns"),
-    (r"\bbooks?\s+open\b", "open blank pages"),
-    (r"\bnewspaper\b", "folded paper"),
+    (r"\b(labeled|inscribed|printed|written)\b", "plain"),
 ]
 
 
@@ -841,6 +836,23 @@ def sanitize_brief(text: str) -> str:
     for pat, sub in _TEXTY_SUBS:
         out = _re.sub(pat, sub, out, flags=_re.IGNORECASE)
     return out
+
+
+def center_crop_image(image_path, target_w: int = 1024, target_h: int = 576) -> bool:
+    """Center-crop an oversize generation to the working size — the cropped
+    margins carry most edge/corner glyphs, so they never reach the upscale."""
+    try:
+        from PIL import Image
+        img = Image.open(image_path).convert("RGB")
+        w, h = img.size
+        if w <= target_w or h <= target_h:
+            return False
+        x0 = (w - target_w) // 2
+        y0 = (h - target_h) // 2
+        img.crop((x0, y0, x0 + target_w, y0 + target_h)).save(image_path)
+        return True
+    except Exception:
+        return False
 
 
 def clean_panel_edges(image_path, strip_frac: float = 0.20) -> bool:
@@ -927,6 +939,7 @@ def _enforce_prompt_identity(prompts: dict, canon_style: str, characters: list) 
         _body = p.rstrip(", ")
         if added:
             _body = _body + ", " + ", ".join(added)
+        _body = sanitize_brief(_body)  # descriptors/style may reintroduce texty nouns
         _body = _body[:max(200, 600 - len(_tail))]
         out[idx] = _body + _tail
     return out
